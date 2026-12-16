@@ -25,6 +25,9 @@ object BlackoutColors {
     val TextMuted = Color(0xFF9FB6D4)
     val TextDisabled = Color(0xFF5C7492)
     val Success = Color(0xFF4CAF7D)
+
+    /** Critical severity (P2 mesh alerts). */
+    val Danger = Color(0xFFE5484D)
 }
 
 @Composable

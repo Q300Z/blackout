@@ -193,6 +193,34 @@ fun HomeScreen(navController: NavHostController) {
                 }
             }
 
+            // P2: Bluetooth mesh entry point (offline alert relay)
+            MaalsiCard(modifier = Modifier.clickable {
+                navController.navigate(Routes.MESH)
+            }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("📡", style = MaterialTheme.typography.titleLarge)
+                        Spacer(modifier = Modifier.padding(horizontal = 8.dp))
+                        Column {
+                            Text(
+                                text = "Local mesh",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            )
+                            Text(
+                                text = "Bluetooth alerts — no network needed",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = BlackoutColors.TextMuted,
+                            )
+                        }
+                    }
+                    Icon(Icons.Filled.KeyboardArrowRight, contentDescription = null)
+                }
+            }
+
             Text(
                 text = "Works fully offline · no account · no data collected",
                 style = MaterialTheme.typography.labelSmall,

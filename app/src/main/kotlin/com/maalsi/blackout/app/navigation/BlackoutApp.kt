@@ -30,6 +30,7 @@ import com.maalsi.blackout.app.theme.BlackoutColors
 import com.maalsi.blackout.app.ui.emergency.EmergencyScreen
 import com.maalsi.blackout.app.ui.home.HomeScreen
 import com.maalsi.blackout.app.ui.kit.KitScreen
+import com.maalsi.blackout.app.ui.mesh.MeshScreen
 import com.maalsi.blackout.app.ui.quiz.QuizScreen
 import com.maalsi.blackout.app.ui.sections.SectionReaderScreen
 import com.maalsi.blackout.app.ui.sections.SectionsScreen
@@ -43,6 +44,7 @@ object Routes {
     const val EMERGENCY = "emergency"
     const val SHELTERS = "shelters"
     const val QUIZ = "quiz"
+    const val MESH = "mesh"
 
     fun section(id: Int) = "section/$id"
 }
@@ -111,6 +113,7 @@ fun BlackoutApp(navController: NavHostController = rememberNavController()) {
             composable(Routes.EMERGENCY) { EmergencyScreen(navController) }
             composable(Routes.SHELTERS) { SheltersScreen(navController) }
             composable(Routes.QUIZ) { QuizScreen(navController) }
+            composable(Routes.MESH) { MeshScreen() }
         }
     }
 }

@@ -60,10 +60,13 @@ class MeshService : Service() {
             val problem = meshProblem()
             if (problem == null) {
                 startEngine()
-                updateMeshNotification("Mesh actif", "Listening for signed MAALSI alerts over Bluetooth")
+                val detail = "Listening for signed MAALSI alerts over Bluetooth"
+                updateMeshNotification("Mesh actif", detail)
+                MeshUiState.publishStatus(MeshUiState.Status(active = true, detail = detail))
             } else {
                 Log.w(TAG, "mesh not started: $problem")
                 updateMeshNotification("Mesh inactif", problem)
+                MeshUiState.publishStatus(MeshUiState.Status(active = false, detail = problem))
             }
         }
         return START_STICKY
@@ -75,6 +78,7 @@ class MeshService : Service() {
         transport = null
         engine = null
         instance = null
+        MeshUiState.publishStatus(MeshUiState.Status(active = false, detail = "Mesh service stopped"))
         super.onDestroy()
     }
 
@@ -139,6 +143,7 @@ class MeshService : Service() {
 
     /** Local notification for a verified, deduped inbound alert (engine callback). */
     private fun notifyAlert(alert: ReceivedAlert) {
+        MeshUiState.publishAlert(alert)
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_mesh_notify)
             .setContentTitle(AlertTemplates.titleFor(alert.textRef))
