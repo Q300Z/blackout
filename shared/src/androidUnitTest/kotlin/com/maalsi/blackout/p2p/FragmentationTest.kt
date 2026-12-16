@@ -1,0 +1,92 @@
+package com.maalsi.blackout.p2p
+
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+
+class FragmentationTest {
+
+    private fun assembler(now: () -> Long = { 0L }) = FragmentAssembler(timeoutMs = 5_000, nowMs = now)
+
+    @Test
+    fun fragment86ByteEnvelopeInto11Chunks() {
+        val envelope = ByteArray(Envelope.ENVELOPE_SIZE) { it.toByte() }
+        val chunks = Fragmenter.fragment(envelope)
+        assertEquals(11, chunks.size)
+        assertEquals(11, chunks[0][0].toInt()) // total
+        assertEquals(0, chunks[0][1].toInt())  // seq
+        assertEquals(10, chunks[10][1].toInt())
+        assertEquals(6, chunks[10].size - Fragmenter.HEADER_SIZE) // last slice: 86 - 10*8
+    }
+
+    @Test
+    fun reassemblyInOrder() {
+        val data = ByteArray(86) { (it * 3 % 251).toByte() }
+        val asm = assembler()
+        var result: ByteArray? = null
+        for (chunk in Fragmenter.fragment(data)) {
+            result = asm.offer("A", chunk) ?: result
+        }
+        assertContentEquals(data, result)
+    }
+
+    @Test
+    fun reassemblyOutOfOrder() {
+        val data = ByteArray(86) { (it % 127).toByte() }
+        val chunks = Fragmenter.fragment(data)
+        val asm = assembler()
+        var result: ByteArray? = null
+        // Deliver every chunk except the last, then the last → completes.
+        for (i in chunks.indices.reversed().drop(1)) {
+            result = asm.offer("A", chunks[i]) ?: result
+        }
+        assertNull(result)
+        result = asm.offer("A", chunks.last()) ?: result
+        assertContentEquals(data, result)
+    }
+
+    @Test
+    fun missingSliceTimesOutAndRestarts() {
+        var now = 0L
+        val asm = assembler { now }
+        val data = ByteArray(86) { it.toByte() }
+        val chunks = Fragmenter.fragment(data)
+
+        // First message: only half the slices arrive.
+        chunks.take(5).forEach { asm.offer("A", it) }
+        // Time passes beyond the timeout → partial dropped.
+        now = 6_000
+        // A fresh message from the same source restarts cleanly.
+        var result: ByteArray? = null
+        chunks.forEach { result = asm.offer("A", it) ?: result }
+        assertContentEquals(data, result)
+    }
+
+    @Test
+    fun interleavedSourcesDoNotMix() {
+        val dataA = ByteArray(86) { (it % 127).toByte() }
+        val dataB = ByteArray(86) { ((it + 50) % 127).toByte() }
+        val chunksA = Fragmenter.fragment(dataA)
+        val chunksB = Fragmenter.fragment(dataB)
+        val asm = assembler()
+
+        var resultA: ByteArray? = null
+        var resultB: ByteArray? = null
+        // Interleave A and B chunks; each source reassembles independently.
+        for (i in chunksA.indices) {
+            resultA = asm.offer("A", chunksA[i]) ?: resultA
+            resultB = asm.offer("B", chunksB[i]) ?: resultB
+        }
+        assertContentEquals(dataA, resultA)
+        assertContentEquals(dataB, resultB)
+    }
+
+    @Test
+    fun malformedChunkIsIgnored() {
+        val asm = assembler()
+        assertNull(asm.offer("A", ByteArray(0)))
+        assertNull(asm.offer("A", byteArrayOf(0))) // total = 0 invalid
+        assertNull(asm.offer("A", byteArrayOf(3, 9))) // seq >= total invalid
+    }
+}
