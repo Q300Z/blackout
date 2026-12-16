@@ -40,9 +40,10 @@ class GossipEngineTest {
         Envelope.wrap(hops, AlertPayloadCodec.encode(signedPayload(alertId = alertId)))
 
     /**
-     * Advance virtual time past one full broadcast window (relay = 30 s,
-     * slice interval 250 ms → 120 rounds). Bounded on purpose: the engine's
-     * periodic fragment-purge loop never idles, so advanceUntilIdle() would hang.
+     * Advance virtual time past one full broadcast window (relay = 12 s,
+     * slice interval 180 ms → 6 rounds of 11 chunks). Bounded on purpose:
+     * the engine's periodic fragment-purge loop never idles, so
+     * advanceUntilIdle() would hang.
      */
     private suspend fun TestScope.settle() {
         advanceTimeBy(40_000)
@@ -58,6 +59,15 @@ class GossipEngineTest {
         }
         return out
     }
+
+    /**
+     * Real envelope chunks only: the idle presence beacon (GossipEngine
+     * sendBeacon) broadcasts a single-slice chunk ([total=1]) every
+     * beaconIntervalMs of virtual time, while a real alert envelope is
+     * always fragmented into 11 slices.
+     */
+    private fun realChunks(): List<ByteArray> =
+        transport.sentChunks.filter { it[0] != 1.toByte() }
 
     @Test
     fun verifiedAlertIsStoredNotifiedAndRelayedWithHopPlusOne() = runTest {
@@ -112,7 +122,7 @@ class GossipEngineTest {
         assertEquals(1, received.size)
         assertEquals(3, received[0].hops)
         assertEquals(0, engine.relayCount)
-        assertTrue(transport.sentChunks.isEmpty())
+        assertTrue(realChunks().isEmpty()) // only idle beacons, no relay
     }
 
     @Test
@@ -148,7 +158,7 @@ class GossipEngineTest {
         assertTrue(store.inbox().isEmpty())
         assertTrue(received.isEmpty())
         assertEquals(0, engine.relayCount)
-        assertTrue(transport.sentChunks.isEmpty())
+        assertTrue(realChunks().isEmpty()) // only idle beacons, no relay
     }
 
     @Test
@@ -209,7 +219,9 @@ class GossipEngineTest {
 
         engine.publishSigned(
             AlertPayloadCodec.encode(signedPayload()),
-            durationMs = 1_000, // 4 rounds of 11 chunks
+            // Each chunk occupies one 180 ms slice, so a round of 11 chunks
+            // spans 1_980 ms: 7_920 ms → exactly 4 rounds.
+            durationMs = 7_920,
         )
 
         val chunksPerRound = Fragmenter.fragment(ByteArray(Envelope.ENVELOPE_SIZE)).size

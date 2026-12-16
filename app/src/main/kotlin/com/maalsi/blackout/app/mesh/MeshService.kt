@@ -35,7 +35,7 @@ import kotlinx.coroutines.launch
  * ([createAlertStore]) and the pinned-key verifier ([DemoSigningKeys.PINNED_VERIFIER]).
  *
  * Lifecycle: started from the UI via [ensureRunning] (startForegroundService),
- * posts the persistent "Mesh actif" notification on channel [CHANNEL_ID] and
+ * posts the persistent "Mesh active" notification on channel [CHANNEL_ID] and
  * turns every verified, deduped inbound alert into a local notification. The
  * demo sender (Mesh screen, DM-2) broadcasts through [sendSigned].
  */
@@ -61,11 +61,11 @@ class MeshService : Service() {
             if (problem == null) {
                 startEngine()
                 val detail = "Listening for signed MAALSI alerts over Bluetooth"
-                updateMeshNotification("Mesh actif", detail)
+                updateMeshNotification("Mesh active", detail)
                 MeshUiState.publishStatus(MeshUiState.Status(active = true, detail = detail))
             } else {
                 Log.w(TAG, "mesh not started: $problem")
-                updateMeshNotification("Mesh inactif", problem)
+                updateMeshNotification("Mesh inactive", problem)
                 MeshUiState.publishStatus(MeshUiState.Status(active = false, detail = problem))
             }
         }
@@ -94,6 +94,7 @@ class MeshService : Service() {
             nowSeconds = { System.currentTimeMillis() / 1_000L },
             nowMs = { System.currentTimeMillis() },
             onAlert = { alert -> notifyAlert(alert) },
+            onPeerSeen = { sourceId, rssi -> MeshUiState.publishPeerSeen(sourceId, rssi) },
         )
         engine = gossipEngine
         gossipEngine.start(scope)
@@ -156,7 +157,7 @@ class MeshService : Service() {
 
     private fun startForegroundNotification() {
         createChannel()
-        val notification = meshNotification("Mesh actif", "Starting the Bluetooth mesh…")
+        val notification = meshNotification("Mesh active", "Starting the Bluetooth mesh…")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 MESH_NOTIFICATION_ID,

@@ -55,11 +55,13 @@ object MeshUuid {
  *   running; every chunk is then pushed with `AdvertisingSet.setAdvertisingData`
  *   while the set advertises (live updates are supported, up to 251 bytes).
  *
- *   BLE 5 extended advertising is enabled when the controller reports
- *   `isLeExtendedAdvertisingSupported` (API 33+); the chunk layout is unchanged
- *   because the reassembler is slice-size agnostic. Caveat: extended
- *   advertisements are invisible to BLE 4.x legacy scanners — mixed-generation
- *   demos must keep both phones on the same capability (docs/DEMO-P2.md).
+ *   Advertisements are always sent in **legacy mode** (31-byte payloads, LE
+ *   1M PHY): BLE 5 extended advertising is invisible to legacy scanners and
+ *   Kable does not surface extended-advertisement payloads to the inbound
+ *   flow (verified on a Pixel 9 Pro → Galaxy A54 hardware test: the receiver's
+ *   controller logged extended-advertisement reports while the app received
+ *   nothing). Legacy mode is universally parseable and the 10-byte chunks
+ *   fit the legacy budget exactly (flags + 128-bit UUID + 10 data bytes = 31).
  */
 class AndroidBleTransport(context: Context) : BleTransport {
 
@@ -138,6 +140,16 @@ class AndroidBleTransport(context: Context) : BleTransport {
     @Volatile
     private var started: AdvertisingSet? = null
 
+    /**
+     * TX power level for the advertising set, lowered at runtime until the
+     * controller accepts one. Samsung SM-S711B firmware rejects HIGH (3) and
+     * MEDIUM (2) synchronously ("unknown txPowerLevel N"), which would
+     * otherwise kill every advertisement on that device; the first level
+     * accepted is remembered for the rest of the process.
+     */
+    @Volatile
+    private var txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+
     private var startDeferred: CompletableDeferred<AdvertisingSet>? = null
 
     override suspend fun sendAdvChunk(chunk: ByteArray) {
@@ -157,6 +169,11 @@ class AndroidBleTransport(context: Context) : BleTransport {
     /**
      * Starts the (single) advertising set with [initialData] — the first chunk
      * of the broadcast — and awaits `onAdvertisingSetStarted` (bounded).
+     *
+     * TX power levels are walked from [txPowerLevel] down to ULTRA_LOW: some
+     * controllers reject HIGH/MEDIUM synchronously (see [txPowerLevel] KDoc).
+     * A non-tx-power failure gives up for this round (the engine retries on
+     * the next broadcast); a rejected level simply moves to the next one.
      */
     private suspend fun ensureAdvertisingSet(initialData: AdvertiseData): AdvertisingSet? {
         val advertiser = this.advertiser ?: run {
@@ -165,34 +182,75 @@ class AndroidBleTransport(context: Context) : BleTransport {
         }
         return startMutex.withLock {
             started ?: run {
-                val deferred = CompletableDeferred<AdvertisingSet>()
-                startDeferred = deferred
-                advertiser.startAdvertisingSet(
-                    buildParameters(),
-                    initialData,
-                    /* scanResponse = */ null,
-                    /* periodicParameters = */ null,
-                    /* periodicData = */ null,
-                    setCallback,
-                )
-                val set = withTimeoutOrNull(SET_START_TIMEOUT_MS) { deferred.await() }
-                startDeferred = null
-                if (set != null) {
-                    Log.i(tag, "advertising set started (extended=${extendedAdvertising})")
-                    started = set
+                var level = txPowerLevel
+                while (level >= AdvertiseSettings.ADVERTISE_TX_POWER_ULTRA_LOW) {
+                    when (val result = tryStartSet(advertiser, initialData, level)) {
+                        is StartResult.Started -> {
+                            txPowerLevel = level
+                            Log.i(tag, "advertising set started (txPowerLevel=$level)")
+                            started = result.set
+                            return@run result.set
+                        }
+                        is StartResult.TxPowerRejected -> level--
+                        is StartResult.Failed -> return@run null
+                    }
                 }
-                set
+                Log.w(tag, "advertising set could not start: every tx power level rejected")
+                null
             }
         }
     }
 
-    private fun buildParameters(): AdvertisingSetParameters {
+    /** One `startAdvertisingSet` attempt at the given TX power level. */
+    private suspend fun tryStartSet(
+        advertiser: BluetoothLeAdvertiser,
+        initialData: AdvertiseData,
+        level: Int,
+    ): StartResult {
+        val deferred = CompletableDeferred<AdvertisingSet>()
+        startDeferred = deferred
+        val outcome: StartResult = try {
+            advertiser.startAdvertisingSet(
+                buildParameters(level),
+                initialData,
+                /* scanResponse = */ null,
+                /* periodicParameters = */ null,
+                /* periodicData = */ null,
+                setCallback,
+            )
+            val set = withTimeoutOrNull(SET_START_TIMEOUT_MS) { deferred.await() }
+            if (set != null) StartResult.Started(set) else StartResult.Failed
+        } catch (error: Exception) {
+            // Samsung throws synchronously from startAdvertisingSet for
+            // rejected levels ("unknown txPowerLevel N"); a failure status
+            // arrives via onAdvertisingSetStarted instead.
+            if (error.message?.contains("txPowerLevel") == true) {
+                Log.w(tag, "txPowerLevel $level rejected (${error.message})")
+                StartResult.TxPowerRejected
+            } else {
+                Log.w(tag, "advertising set start failed: ${error::class.simpleName}: ${error.message}")
+                StartResult.Failed
+            }
+        }
+        startDeferred = null
+        return outcome
+    }
+
+    private sealed interface StartResult {
+        data class Started(val set: AdvertisingSet) : StartResult
+        object TxPowerRejected : StartResult
+        object Failed : StartResult
+    }
+
+    private fun buildParameters(txPowerLevel: Int): AdvertisingSetParameters {
         val builder = AdvertisingSetParameters.Builder()
             .setConnectable(false)
             .setScannable(false)
             .setInterval(ADVERTISE_INTERVAL_0_625_MS) // 160 * 0.625 ms = 100 ms
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-        builder.setLegacyMode(!extendedAdvertising)
+            .setTxPowerLevel(txPowerLevel)
+        // Always legacy: extended advertisements are not reliably delivered to
+        // scanner apps across generations (see class KDoc).
+        builder.setLegacyMode(true)
         return builder.build()
     }
 

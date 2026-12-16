@@ -10,13 +10,23 @@ import kotlinx.coroutines.launch
 data class GossipConfig(
     /** RFC: hopCount ≤ 3 — an alert received with hops == maxHops is never forwarded. */
     val maxHops: Int = 3,
-    val sliceIntervalMs: Long = 250,
+    val sliceIntervalMs: Long = 180,
     /** Demo sender: broadcast a signed alert for ~30 s (DM-2). */
     val senderBroadcastMs: Long = 30_000,
-    /** Relay window: a forwarding peer rebroadcasts for the same duration. */
-    val relayBroadcastMs: Long = 30_000,
+    /**
+     * Relay window: a forwarding peer rebroadcasts for ~12 s. Bounded on
+     * purpose: with 11 slices per round that is ~6 full passes — enough
+     * redundancy for phones in the same room, while shortening the half-duplex
+     * blind windows each device suffers while transmitting.
+     */
+    val relayBroadcastMs: Long = 12_000,
     /** Fragments incomplete after this delay are dropped (anti-stall). */
     val assemblyTimeoutMs: Long = 10_000,
+    /** Idle presence beacon: keeps the peer list alive (DM hardware tests). */
+    val beaconIntervalMs: Long = 5_000,
+    /** How long each beacon burst lasts (one slice is enough: the set keeps
+     *  advertising the beacon chunk until the next sendAdvChunk replaces it). */
+    val beaconBroadcastMs: Long = 250,
 )
 
 /**
@@ -41,7 +51,7 @@ class GossipEngine(
     private val nowSeconds: () -> Long,
     private val nowMs: () -> Long,
     private val onAlert: suspend (ReceivedAlert) -> Unit,
-    private val onPeerSeen: (String) -> Unit = {},
+    private val onPeerSeen: (sourceId: String, rssi: Int) -> Unit = { _, _ -> },
     private val config: GossipConfig = GossipConfig(),
 ) {
     private val assembler = FragmentAssembler(config.assemblyTimeoutMs, nowMs)
@@ -53,11 +63,14 @@ class GossipEngine(
     var relayCount: Int = 0
         private set
 
+    /** True while an alert/relay broadcast owns the advertiser (beacon guard). */
+    private var broadcastActive = false
+
     /** Start scanning + periodic fragment purge on [scope]. */
     fun start(scope: CoroutineScope) {
         scope.launch {
             transport.inbound().collect { raw ->
-                onPeerSeen(raw.sourceId)
+                onPeerSeen(raw.sourceId, raw.rssi)
                 val envelope = assembler.offer(raw.sourceId, raw.data) ?: return@collect
                 // Handle off the collector so a 30 s relay never blocks scanning.
                 scope.launch { handleEnvelope(envelope, raw.sourceId) }
@@ -67,6 +80,16 @@ class GossipEngine(
             while (isActive) {
                 delay(config.assemblyTimeoutMs / 2)
                 assembler.purgeExpired()
+            }
+        }
+        // Idle presence beacon: lets peers appear in "Detected devices" before
+        // any alert is sent. Best-effort guard: a beacon that overlaps a real
+        // broadcast is simply dropped by the receiver's reassembler (chunk
+        // restart), and alerts repeat for ~12 s, so delivery is unaffected.
+        scope.launch {
+            while (isActive) {
+                delay(config.beaconIntervalMs)
+                if (!broadcastActive) sendBeacon()
             }
         }
     }
@@ -118,11 +141,37 @@ class GossipEngine(
         relayedBy.getOrPut(alertId) { mutableSetOf() }.add(sourceId)
 
     private suspend fun broadcastEnvelope(envelope: ByteArray, durationMs: Long) {
-        val chunks = Fragmenter.fragment(envelope)
-        val rounds = maxOf(1, (durationMs / config.sliceIntervalMs).toInt())
-        repeat(rounds) {
-            for (chunk in chunks) transport.sendAdvChunk(chunk)
-            delay(config.sliceIntervalMs)
+        broadcastActive = true
+        try {
+            val chunks = Fragmenter.fragment(envelope)
+            // One full slice per chunk: the controller samples advertising
+            // data once per interval (~100 ms), so back-to-back updates
+            // collapse into a single transmitted chunk and the receiver
+            // could never reassemble the envelope (verified on hardware).
+            val rounds = maxOf(1, (durationMs / (chunks.size * config.sliceIntervalMs)).toInt())
+            repeat(rounds) {
+                for (chunk in chunks) {
+                    transport.sendAdvChunk(chunk)
+                    delay(config.sliceIntervalMs)
+                }
+            }
+        } finally {
+            broadcastActive = false
         }
+    }
+
+    /**
+     * Idle presence beacon: a single-byte envelope that no receiver can
+     * assemble into a valid alert (Envelope.unwrap rejects any size != 86),
+     * so it exists purely to make this device visible in peers' scan feeds
+     * (onPeerSeen fires before reassembly completes).
+     */
+    private suspend fun sendBeacon() {
+        broadcastEnvelope(byteArrayOf(BEACON_MARKER), config.beaconBroadcastMs)
+    }
+
+    private companion object {
+        /** Not a valid envelope marker; receivers silently drop it. */
+        const val BEACON_MARKER: Byte = 0x00
     }
 }

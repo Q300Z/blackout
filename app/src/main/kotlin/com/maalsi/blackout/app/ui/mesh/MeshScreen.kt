@@ -72,25 +72,27 @@ fun MeshScreen() {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = "Maillage local",
+                text = "Local mesh",
                 style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
             )
             Text(
-                text = "Alertes signées MAALSI, relayées téléphone à téléphone.",
+                text = "Signed MAALSI alerts, relayed phone to phone.",
                 style = MaterialTheme.typography.bodySmall,
                 color = BlackoutColors.TextMuted,
             )
 
             StatusCard(status)
 
+            PeerSection()
+
             Text(
-                text = "Alertes reçues cette session",
+                text = "Alerts received this session",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             )
             if (sessionAlerts.isEmpty()) {
                 MaalsiCard(withBorder = false) {
                     Text(
-                        text = "Aucune alerte reçue pour l'instant. Allumez le Bluetooth d'un second téléphone avec Blackout! ouvert, puis diffusez une alerte démo.",
+                        text = "No alerts received yet. Turn on Bluetooth on a second phone with Blackout! open, then broadcast a demo alert.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = BlackoutColors.TextMuted,
                     )
@@ -120,7 +122,7 @@ private fun StatusCard(status: MeshUiState.Status) {
             Spacer(modifier = Modifier.padding(horizontal = 8.dp))
             Column {
                 Text(
-                    text = if (status.active) "Mesh actif" else "Mesh inactif",
+                    text = if (status.active) "Mesh active" else "Mesh inactive",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = if (status.active) BlackoutColors.Success else BlackoutColors.Text,
                 )
@@ -138,6 +140,61 @@ private fun StatusCard(status: MeshUiState.Status) {
     }
 }
 
+/**
+ * Count + list of mesh devices whose advertisements this device can hear
+ * (populated by the gossip engine's onPeerSeen callback — one entry per
+ * distinct source address seen over the mesh service UUID).
+ */
+@Composable
+private fun PeerSection() {
+    val peers by MeshUiState.peers.collectAsState()
+    Text(
+        text = "Detected devices (${peers.size})",
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+    )
+    SpacerHeight(8.dp)
+    MaalsiCard(withBorder = false) {
+        if (peers.isEmpty()) {
+            Text(
+                text = "No mesh device heard yet. A device appears here as soon as its signed alerts reach you over Bluetooth.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = BlackoutColors.TextMuted,
+            )
+        } else {
+            val now = System.currentTimeMillis()
+            peers.forEachIndexed { index, peer ->
+                if (index > 0) SpacerHeight(10.dp)
+                val fresh = now - peer.lastSeenAt < 5_000
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "● …${peer.id.takeLast(11)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (fresh) BlackoutColors.Success else BlackoutColors.Text,
+                    )
+                    Text(
+                        text = "${peer.rssi} dBm · ${agoLabel(now - peer.lastSeenAt)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BlackoutColors.TextMuted,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun agoLabel(deltaMillis: Long): String {
+    val seconds = deltaMillis / 1000
+    return when {
+        seconds < 2 -> "just now"
+        seconds < 60 -> "${seconds}s ago"
+        else -> "${seconds / 60} min ago"
+    }
+}
+
 /** DM-2 demo emitter: broadcast the three CONTENT.md templates, signed, ~30 s. */
 @Composable
 private fun DemoEmitter() {
@@ -145,7 +202,7 @@ private fun DemoEmitter() {
     var broadcasting by remember { mutableStateOf<AlertTemplate?>(null) }
 
     Text(
-        text = "Émetteur démo (DM-2) — diffuser une alerte signée pendant ~30 s :",
+        text = "Demo emitter (DM-2) — broadcast a signed alert for ~30 s:",
         style = MaterialTheme.typography.labelSmall,
         color = BlackoutColors.TextDisabled,
     )
@@ -174,7 +231,7 @@ private fun DemoEmitter() {
         ) {
             Text(
                 text = if (broadcasting == template) {
-                    "Diffusion en cours…"
+                    "Broadcasting…"
                 } else {
                     "ALERT-${template.textRef} — ${template.title}"
                 },
@@ -215,7 +272,7 @@ private fun AlertRow(alert: ReceivedAlert) {
         )
         SpacerHeight(4.dp)
         Text(
-            text = "id ${alert.alertId} · ${alert.hops} saut(s) · TTL ${alert.ttlSec / 3600} h",
+            text = "id ${alert.alertId} · ${alert.hops} hop(s) · TTL ${alert.ttlSec / 3600} h",
             style = MaterialTheme.typography.labelSmall,
             color = BlackoutColors.TextMuted,
         )
