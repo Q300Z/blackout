@@ -81,7 +81,7 @@ fun EmergencyScreen(navController: NavHostController) {
                 // Offline banner — orange, never red.
                 MaalsiCard(withBorder = false) {
                     Text(
-                        text = "OFFLINE — everything is here. No network needed.",
+                        text = "Everything is here — your emergency card.",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = BlackoutColors.Primary,
                     )

@@ -35,7 +35,7 @@ object AlertTemplates {
         AlertTemplate(
             textRef = 2,
             title = "Shelter open nearby",
-            text = "Shelter open nearby: City Hall Annex, 400 m. Offline route available.",
+            text = "Shelter open nearby: City Hall Annex, 400 m. Follow the marked route.",
             ttlSec = 12 * 3600,
             severity = 1,
             category = 2,
@@ -55,5 +55,5 @@ object AlertTemplates {
     fun titleFor(textRef: Int): String = byTextRef(textRef)?.title ?: "MAALSI alert"
 
     fun textFor(textRef: Int): String = byTextRef(textRef)?.text
-        ?: "Signed MAALSI alert received over the offline mesh."
+        ?: "Signed MAALSI alert received over the mesh."
 }

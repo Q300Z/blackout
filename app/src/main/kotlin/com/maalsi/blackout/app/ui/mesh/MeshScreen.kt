@@ -76,7 +76,7 @@ fun MeshScreen() {
                 style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
             )
             Text(
-                text = "Alertes signées MAALSI, relayées téléphone à téléphone — sans réseau, sans serveur.",
+                text = "Alertes signées MAALSI, relayées téléphone à téléphone.",
                 style = MaterialTheme.typography.bodySmall,
                 color = BlackoutColors.TextMuted,
             )
@@ -210,7 +210,7 @@ private fun AlertRow(alert: ReceivedAlert) {
         SpacerHeight(4.dp)
         Text(
             text = template?.text
-                ?: "Signed MAALSI alert received over the offline mesh.",
+                ?: "Signed MAALSI alert received over the mesh.",
             style = MaterialTheme.typography.bodyMedium,
         )
         SpacerHeight(4.dp)

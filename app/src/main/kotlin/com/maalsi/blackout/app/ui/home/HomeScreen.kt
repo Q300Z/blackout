@@ -215,7 +215,7 @@ fun HomeScreen(navController: NavHostController) {
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             )
                             Text(
-                                text = "Bluetooth alerts — no network needed",
+                                text = "Bluetooth alerts — phone to phone",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = BlackoutColors.TextMuted,
                             )
@@ -226,7 +226,7 @@ fun HomeScreen(navController: NavHostController) {
             }
 
             Text(
-                text = "Works fully offline · no account · no data collected",
+                text = "No account · no data collected",
                 style = MaterialTheme.typography.labelSmall,
                 color = BlackoutColors.TextDisabled,
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
