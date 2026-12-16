@@ -1,0 +1,52 @@
+-- P2P alert persistence (contract: shared/src/commonMain/kotlin/com/maalsi/blackout/p2p/README.md).
+-- alerts_inbox: verified, MAALSI-signed alerts received over the BLE mesh.
+-- seen_alerts:  dedup table — an alertId is processed exactly once per device.
+
+CREATE TABLE alerts_inbox (
+    alertId    INTEGER NOT NULL PRIMARY KEY,
+    issuedAt   INTEGER NOT NULL,
+    ttlSec     INTEGER NOT NULL,
+    severity   INTEGER NOT NULL,
+    category   INTEGER NOT NULL,
+    langId     INTEGER NOT NULL,
+    textRef    INTEGER NOT NULL,
+    payload    BLOB    NOT NULL,
+    receivedAt INTEGER NOT NULL,
+    hops       INTEGER NOT NULL
+);
+
+CREATE TABLE seen_alerts (
+    alertId INTEGER NOT NULL PRIMARY KEY,
+    seenAt  INTEGER NOT NULL
+);
+
+-- Circular buffer: keep at most 512 inbox entries (newest first).
+insertAlert:
+INSERT OR IGNORE INTO alerts_inbox
+    (alertId, issuedAt, ttlSec, severity, category, langId, textRef, payload, receivedAt, hops)
+VALUES
+    (:alertId, :issuedAt, :ttlSec, :severity, :category, :langId, :textRef, :payload, :receivedAt, :hops);
+
+purgeInbox:
+DELETE FROM alerts_inbox
+WHERE alertId NOT IN (
+    SELECT alertId FROM alerts_inbox ORDER BY receivedAt DESC LIMIT 512
+);
+
+markSeen:
+INSERT OR IGNORE INTO seen_alerts (alertId, seenAt) VALUES (:alertId, :seenAt);
+
+isSeen:
+SELECT EXISTS(SELECT 1 FROM seen_alerts WHERE alertId = :alertId);
+
+selectInbox:
+SELECT alertId, issuedAt, ttlSec, severity, category, langId, textRef, payload, receivedAt, hops
+FROM alerts_inbox
+ORDER BY receivedAt DESC
+LIMIT :limit;
+
+clearAll:
+DELETE FROM alerts_inbox;
+
+clearSeen:
+DELETE FROM seen_alerts;
