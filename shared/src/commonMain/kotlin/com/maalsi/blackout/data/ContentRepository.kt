@@ -79,10 +79,10 @@ object ContentRepository {
                 Paragraph("Three boxes cover 90 % of the basics:"),
                 Bullet("Water & food: 2–3 L per person per day, 3-day reserve; canned food; manual can opener."),
                 Bullet("Light & power: flashlight (not candles), power banks, batteries, battery radio."),
-                Bullet("Information & papers: saved numbers (offline card), small cash, IDs and meds list."),
+                Bullet("Information & papers: saved numbers (emergency card), small cash, IDs and meds list."),
                 Paragraph(
                     "Add: agree a meeting point with your family; charge devices now; save the " +
-                        "offline content of this app while you still have internet."
+                        "key content of this app while you still have internet."
                 ),
                 Paragraph("Rule of thumb from the official guidance: plan for 72 hours at home, keeping 6 litres of water per person."),
             ),
@@ -151,7 +151,7 @@ object ContentRepository {
             blocks = listOf(
                 Paragraph(
                     "You now know exactly what to do before, during and after — and MAALSI Corp " +
-                        "has prepared you for it: the offline card, the shelter list, the mesh " +
+                        "has prepared you for it: the emergency card, the shelter list, the mesh " +
                         "alerts and a safety officer who answers. A blackout is an inconvenience " +
                         "with a plan, not a risk you face alone."
                 ),
@@ -176,7 +176,7 @@ object ContentRepository {
         KitItem("flashlight", KitGroup.LIGHT_POWER, "Flashlight + spare batteries", "A flashlight, not candles."),
         KitItem("power_banks", KitGroup.LIGHT_POWER, "Power banks ×2", "Charge them now, while you can."),
         KitItem("battery_radio", KitGroup.LIGHT_POWER, "Battery radio", "Keeps you on official information."),
-        KitItem("saved_numbers", KitGroup.INFO_PAPERS, "Emergency numbers saved", "The offline card does this for you."),
+        KitItem("saved_numbers", KitGroup.INFO_PAPERS, "Emergency numbers saved", "The emergency card does this for you."),
         KitItem("small_cash", KitGroup.INFO_PAPERS, "Small cash", "Card machines need power."),
         KitItem("ids_meds", KitGroup.INFO_PAPERS, "IDs and meds list", "Photos on your phone + paper copy."),
         KitItem("meeting_point", KitGroup.INFO_PAPERS, "Family meeting point", "Agree it now, not during the outage."),
@@ -270,6 +270,8 @@ object ContentRepository {
             capacity = 220,
             status = ShelterStatus.OPEN,
             amenities = listOf("Charging points", "Water", "First aid"),
+            lat = 48.8608,
+            lng = 2.3784,
         ),
         Shelter(
             id = 2,
@@ -279,6 +281,8 @@ object ContentRepository {
             capacity = 350,
             status = ShelterStatus.OPEN,
             amenities = listOf("Heating", "Rest area"),
+            lat = 48.8805,
+            lng = 2.3890,
         ),
         Shelter(
             id = 3,
@@ -288,6 +292,8 @@ object ContentRepository {
             capacity = 140,
             status = ShelterStatus.OPENING_LATER,
             amenities = listOf("Opens 18:00", "Water"),
+            lat = 48.8490,
+            lng = 2.3950,
         ),
         Shelter(
             id = 4,
@@ -297,6 +303,8 @@ object ContentRepository {
             capacity = 90,
             status = ShelterStatus.OPEN,
             amenities = listOf("Quiet room", "Charging points"),
+            lat = 48.8545,
+            lng = 2.3620,
         ),
         Shelter(
             id = 5,
@@ -306,6 +314,8 @@ object ContentRepository {
             capacity = 500,
             status = ShelterStatus.OPEN,
             amenities = listOf("Water", "Medical post", "Pet area"),
+            lat = 48.8690,
+            lng = 2.3640,
         ),
         Shelter(
             id = 6,
@@ -315,6 +325,8 @@ object ContentRepository {
             capacity = 120,
             status = ShelterStatus.CLOSED,
             amenities = listOf("Reopens when roads are confirmed safe"),
+            lat = 48.8330,
+            lng = 2.3690,
         ),
     ).sortedBy { it.distanceMeters }
 

@@ -60,6 +60,9 @@ data class Shelter(
     val capacity: Int,
     val status: ShelterStatus,
     val amenities: List<String>,
+    /** FICTIVE demo coordinates (WGS84) for the P3 demo map — see OQ-2. */
+    val lat: Double,
+    val lng: Double,
 )
 
 /** Emergency contact shown on the offline card (S5). */
