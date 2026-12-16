@@ -1,8 +1,8 @@
 package com.maalsi.blackout.app.navigation
 
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Place
@@ -17,8 +17,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.navigation.NavDestination.Companion.hierarchy
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -51,10 +49,21 @@ object Routes {
 
 private data class BottomItem(val route: String, val label: String, val icon: ImageVector)
 
+/**
+ * Top-level tabs (P3 point 5: the Kit tab moved into the Guide). The bottom
+ * bar is only shown on these routes; child screens (section reader, kit,
+ * quiz, mesh) get the full screen back — P3 point 2.
+ */
+private val topRoutes = setOf(
+    Routes.HOME,
+    Routes.SECTIONS,
+    Routes.SHELTERS,
+    Routes.EMERGENCY,
+)
+
 private val bottomItems = listOf(
     BottomItem(Routes.HOME, "Home", Icons.Filled.Home),
     BottomItem(Routes.SECTIONS, "Guide", Icons.Filled.List),
-    BottomItem(Routes.KIT, "Kit", Icons.Filled.CheckCircle),
     BottomItem(Routes.SHELTERS, "Shelters", Icons.Filled.Place),
     BottomItem(Routes.EMERGENCY, "Card", Icons.Filled.Share),
 )
@@ -63,35 +72,41 @@ private val bottomItems = listOf(
 fun BlackoutApp(navController: NavHostController = rememberNavController()) {
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
+    val showBottomBar = currentDestination?.route in topRoutes
 
     Scaffold(
         containerColor = BlackoutColors.BgBottom,
+        // P3 point 3: edge-to-edge — the outer Scaffold must not consume the
+        // status-bar inset a second time; each screen handles its own insets
+        // (inner Scaffolds use safeDrawing, Home/Mesh pad manually).
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            NavigationBar(containerColor = BlackoutColors.Surface) {
-                bottomItems.forEach { item ->
-                    val selected = currentDestination?.hierarchy
-                        ?.any { it.route == item.route } == true
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = {
-                            navController.navigate(item.route) {
-                                popUpTo(navController.graph.findStartDestination().id) {
-                                    saveState = true
+            if (showBottomBar) {
+                NavigationBar(containerColor = BlackoutColors.Surface) {
+                    bottomItems.forEach { item ->
+                        val selected = currentDestination?.route == item.route
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = {
+                                // P3 point 2: tabs (and especially « Home »)
+                                // always return to the top-level route and
+                                // clear everything stacked above it.
+                                navController.navigate(item.route) {
+                                    popUpTo(Routes.HOME) { inclusive = false }
+                                    launchSingleTop = true
                                 }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
-                        icon = { Icon(item.icon, contentDescription = item.label) },
-                        label = { Text(item.label) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = BlackoutColors.Primary,
-                            selectedTextColor = BlackoutColors.Text,
-                            unselectedIconColor = BlackoutColors.TextMuted,
-                            unselectedTextColor = BlackoutColors.TextMuted,
-                            indicatorColor = BlackoutColors.SurfaceRaised,
-                        ),
-                    )
+                            },
+                            icon = { Icon(item.icon, contentDescription = item.label) },
+                            label = { Text(item.label) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = BlackoutColors.Primary,
+                                selectedTextColor = BlackoutColors.Text,
+                                unselectedIconColor = BlackoutColors.TextMuted,
+                                unselectedTextColor = BlackoutColors.TextMuted,
+                                indicatorColor = BlackoutColors.SurfaceRaised,
+                            ),
+                        )
+                    }
                 }
             }
         }
