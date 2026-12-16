@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Dark-only theme, MAALSI navy gradient handled by Compose; these values
-         avoid any white flash before the first frame. -->
+    <!-- System-driven theme (P3 point 1). The navy/light gradient and all
+         surfaces are painted by Compose edge-to-edge; the window chrome is
+         transparent so no band shows above the status bar. -->
     <style name="Theme.Blackout" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/bg_bottom</item>
-        <item name="android:statusBarColor">@color/bg_top</item>
-        <item name="android:navigationBarColor">@color/bg_bottom</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:colorAccent">@color/orange</item>
     </style>
 </resources>

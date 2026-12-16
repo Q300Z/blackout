@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark window colors — MAALSI navy gradient, mirrored by Theme.kt
+         DarkPalette. -->
+    <color name="bg_top">#FF033868</color>
+    <color name="bg_bottom">#FF021430</color>
+    <color name="surface">#FF0A2748</color>
+    <color name="orange">#FFFF7A00</color>
+</resources>

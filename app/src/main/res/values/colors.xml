@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_top">#033868</color>
-    <color name="bg_bottom">#021430</color>
-    <color name="surface">#0A2748</color>
-    <color name="orange">#FF7A00</color>
+    <!-- Light (default) window colors — MAALSI palette, mirrored by
+         Theme.kt LightPalette. values-night/ holds the dark variants so the
+         very first frame matches the system theme (no flash). -->
+    <color name="bg_top">#FFE7EDF5</color>
+    <color name="bg_bottom">#FFF7F9FC</color>
+    <color name="surface">#FFFFFFFF</color>
+    <color name="orange">#FFFF7A00</color>
 </resources>
