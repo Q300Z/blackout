@@ -5,7 +5,7 @@ Checklist de recette pour l'app « Blackout! » (MAALSI Corp) après le lot P4a
 `P4A-PLAN.md` ; ce document ne couvre que les **tests manuels sur téléphones**.
 
 Prérequis : deux téléphones (Pixel 9 Pro + 2ᵉ appareil si disponible — le
-Galaxy `notre Galaxy de test` était hors d'atteinte fin P3.5), mode avion + Bluetooth
+Galaxy S23 FE était hors d'atteinte fin P3.5), mode avion + Bluetooth
 activé sur les deux, permissions BLE + notifications accordées.
 
 ## 1. Contrat radio v2 — résumé

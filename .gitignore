@@ -6,3 +6,7 @@ local.properties
 captures/
 .externalNativeBuild/
 .cxx/
+
+# Internal working notes (not for public)
+NOTES.md
+.kotlin/
