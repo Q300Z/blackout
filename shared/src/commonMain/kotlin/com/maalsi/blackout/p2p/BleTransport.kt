@@ -46,6 +46,14 @@ interface BleTransport {
      */
     val advertisingTxPowerLevel: Int? get() = null
 
+    /**
+     * Audit cause #8 — advertising duty cycle: apply a new controller-side
+     * advertising interval (ms) to the running advertising set (see
+     * [AdvertiseScheduler]). Default is a no-op for transports that keep a
+     * fixed interval or have no advertising set.
+     */
+    fun applyAdvertisingIntervalMs(intervalMs: Long) {}
+
     fun close()
 }
 

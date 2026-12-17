@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- P2P (P2) Bluetooth permissions, declared ahead of time so P2 starts clean.
          neverForLocation: BLE scanning is for the mesh, never for location. -->
@@ -8,6 +9,21 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Legacy Bluetooth stack for API <= 30 devices (were provided by
+         kable-default-permissions, now declared here so the app controls the
+         caps: BLUETOOTH_SCAN/neverForLocation covers API 31+). -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <!-- Coarse location: legacy scanning requirement on API <= 30 only
+         (fine location below is requested at runtime on every version). -->
+    <uses-permission
+        android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="30"
+        tools:ignore="ProtectedPermissions" />
     <!-- Fine location, needed on all SDK versions: BLE scanning requires it
          on API <= 30 (Kable enforces a location check there; on API 31+ the
          BLUETOOTH_SCAN neverForLocation flag suffices for the mesh), and the
@@ -27,6 +43,11 @@
     <!-- F7a: restart the mesh after reboot (FGS-start exemption applies to
          BOOT_COMPLETED receivers on Android 12+). -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Audit fix 3: the battery-exemption prompt
+         (ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, MainActivity + Settings)
+         requires this NORMAL permission — without it strict OEM ROMs throw
+         SecurityException on startActivity (we only catch ActivityNotFound). -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- No INTERNET permission: P1 is fully offline by design. -->
 
@@ -47,6 +68,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Blackout">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

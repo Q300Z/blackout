@@ -67,7 +67,6 @@ import com.maalsi.blackout.app.mesh.tracerEnabledFlow
 import com.maalsi.blackout.app.navigation.Routes
 import com.maalsi.blackout.app.theme.BlackoutColors
 import com.maalsi.blackout.app.theme.ScreenBackground
-import com.maalsi.blackout.app.ui.common.AdminOnlyPanel
 import com.maalsi.blackout.app.ui.common.MaalsiCard
 import com.maalsi.blackout.app.ui.common.PhaseLabel
 import com.maalsi.blackout.app.ui.common.SpacerHeight
@@ -111,7 +110,7 @@ fun SettingsScreen(navController: NavHostController) {
                 onEdit = { navController.navigate(Routes.MESH_IDENTITY) },
             )
 
-            NearbyDevicesSection(deviceName ?: "This device", admin, peers, now)
+            NearbyDevicesSection(peers, now)
 
             // Visible to every device (not admin-gated): the radio kill-switch
             // and the opt-in tracer.
@@ -123,15 +122,15 @@ fun SettingsScreen(navController: NavHostController) {
             // re-opens the system dialog when needed.
             DemoBatterySection(context)
 
-            // Admin-only view (same MeshIdentity.adminFlow gate as AlertsCenter).
+            // Admin-only sections: rendered ONLY for admins (same
+            // MeshIdentity.adminFlow gate as AlertsCenter). Non-admins see
+            // nothing here — no "Admin only" placeholder for regular users;
+            // the "Admin mode (demo)" toggle above is the single door, and
+            // direct deep links to the admin screens still hit their own
+            // AdminGuard refusal panel.
             if (admin) {
                 SharedPositionsEntry(navController)
                 MeshTechnicalSection(peers, queue, navController)
-            } else {
-                // Security fix #2: discreet "Admin only" panel + way home
-                // instead of the technical sections — deep link / back
-                // stack safe, nothing crashes.
-                AdminOnlyPanel(navController)
             }
         }
     }
@@ -228,8 +227,6 @@ private fun DeviceIdentitySection(
 
 @Composable
 private fun NearbyDevicesSection(
-    localName: String,
-    localAdmin: Boolean,
     peers: List<com.maalsi.blackout.p2p.PeerRegistry.Entry>,
     now: Long,
 ) {
@@ -237,18 +234,7 @@ private fun NearbyDevicesSection(
         PhaseLabel("Nearby devices")
         SpacerHeight(8.dp)
         MaalsiCard(withBorder = true) {
-            DeviceRow(
-                name = localName,
-                dotColor = if (localAdmin) BlackoutColors.Primary else BlackoutColors.Success,
-                tags = buildList {
-                    add("peer" to BlackoutColors.TextMuted)
-                    if (localAdmin) add("ADMIN" to BlackoutColors.Primary)
-                },
-                lastSeen = "now",
-                lastSeenMuted = false,
-            )
             if (peers.isEmpty()) {
-                SpacerHeight(4.dp)
                 Text(
                     text = "No mesh device heard yet.",
                     style = MaterialTheme.typography.bodySmall,

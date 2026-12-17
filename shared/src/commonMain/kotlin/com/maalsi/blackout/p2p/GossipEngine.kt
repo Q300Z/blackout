@@ -6,6 +6,7 @@ import com.maalsi.blackout.data.InMemoryMessageStore
 import com.maalsi.blackout.data.MessageRecord
 import com.maalsi.blackout.data.MessageStore
 import com.maalsi.blackout.data.ReceivedAlert
+import com.maalsi.blackout.data.TracerMarker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -58,6 +59,10 @@ data class GossipConfig(
      * most, emitted only while the advertiser is idle.
      */
     val presenceIntervalMs: Long = 15_000,
+    /** Delay before the first PRESENCE burst (null = same as [presenceIntervalMs]). */
+    val initialPresenceDelayMs: Long? = null,
+    /** Whether hearing an unknown BLE source triggers an early PRESENCE reply. */
+    val replyToUnknownSource: Boolean = false,
     /** How long each PRESENCE burst lasts (a record is ≤ 2 slices). */
     val presenceBroadcastMs: Long = 600,
     /**
@@ -158,8 +163,17 @@ class GossipEngine(
      * Null/false = the record is accepted as unverified (legacy fallback).
      */
     private val ed25519Verify: ((publicKey: ByteArray, payload: ByteArray, signature: ByteArray) -> Boolean)? = null,
+    /** Callback invoked when a delivery ACK (TYPE_ACK) arrives for an outbound msgId. */
+    private val onMessageAck: suspend (msgId: Long) -> Unit = {},
 ) {
     private val assembler = FragmentAssembler(config.assemblyTimeoutMs, nowMs)
+
+    /**
+     * Audit cause #8 — advertising duty cycle: idle backoff 100 ms → 2.5 s,
+     * reset on any traffic. Applied to the transport's advertising set by the
+     * purge tick and around every broadcast.
+     */
+    private val advertiseScheduler = AdvertiseScheduler()
 
     /** DHT-lite peer table (docs/P4A-PLAN.md §7), fed by scan + PRESENCE. */
     val registry = PeerRegistry(nowMs)
@@ -196,6 +210,13 @@ class GossipEngine(
      */
     private val seenMessages = mutableSetOf<Long>()
     private val relayedMessages = mutableMapOf<Long, MutableSet<String>>()
+    private val seenAcks = mutableSetOf<Long>()
+    private val relayedAcks = mutableMapOf<Long, MutableSet<String>>()
+
+    private var cachedPresenceEnvelope: ByteArray? = null
+    private var cachedPresenceKey: String? = null
+    private var cachedPresenceAtMs: Long = 0L
+    private var lastPresenceSentAtMs: Long = 0L
 
     /** Number of alerts forwarded by this device (debug/stats). */
     var relayCount: Int = 0
@@ -206,6 +227,9 @@ class GossipEngine(
 
     /** Start scan supervision, queue worker, PRESENCE loop and fragment purge on [scope]. */
     fun start(scope: CoroutineScope) {
+        // Audit cause #8: the idle clock starts at engine start (a fresh boot
+        // is not "busy" — the ladder must be able to back off from tick one).
+        advertiseScheduler.onTraffic(nowMs())
         scope.launch {
             // F7b: resume jobs that were in flight when the process died
             // (crash / LMK / reboot) BEFORE the worker loop drains the channel.
@@ -216,6 +240,14 @@ class GossipEngine(
             while (isActive) {
                 delay(config.assemblyTimeoutMs / 2)
                 assembler.purgeExpired()
+                // Audit cause #8: advertising duty cycle — own transmissions
+                // count as traffic (fast interval), otherwise the ladder
+                // backs off while the mesh is idle.
+                if (broadcastActive || queue.busy) {
+                    advertiseScheduler.onTraffic(nowMs())
+                } else {
+                    applyAdvertiseInterval()
+                }
                 // Audit fix 1: refresh transport-level health fields (tx
                 // power, advertising state) on the same slow tick.
                 publishHealth()
@@ -241,11 +273,12 @@ class GossipEngine(
         }
         // PRESENCE loop (replaces the v1 idle beacon): keeps this device in
         // peers' registries. Skipped while a real transmission owns the
-        // advertiser; a missed beat simply delays the next one by 15 s.
+        // advertiser; a missed beat simply delays the next one by presenceIntervalMs.
         scope.launch {
+            delay(config.initialPresenceDelayMs ?: config.presenceIntervalMs)
             while (isActive) {
-                delay(config.presenceIntervalMs)
                 if (!broadcastActive && !queue.busy) sendPresence()
+                delay(config.presenceIntervalMs)
             }
         }
     }
@@ -268,12 +301,21 @@ class GossipEngine(
                 transport.inbound().collect { raw ->
                     lastActivityMs = nowMs()
                     chunksReceived++
+                    // Audit cause #8: inbound traffic snaps the advertising
+                    // duty cycle back to the fast interval right away (the
+                    // transport no-ops while the interval is unchanged).
+                    advertiseScheduler.onTraffic(nowMs())
+                    applyAdvertiseInterval()
                     // Audit fix 4: publish immediately so the diagnostics
                     // screen shows live receive counts (the slow purge tick
                     // alone would lag by assemblyTimeoutMs/2).
                     publishHealth()
+                    val unknownSource = config.replyToUnknownSource && registry.nameFor(raw.sourceId) == null
                     onPeerSeen(raw.sourceId, raw.rssi)
                     registryTouch(raw.sourceId, raw.rssi)
+                    if (unknownSource && !broadcastActive && !queue.busy && nowMs() - lastPresenceSentAtMs >= 4_000L) {
+                        scope.launch { if (!broadcastActive && !queue.busy) sendPresence() }
+                    }
                     val envelope = assembler.offer(raw.sourceId, raw.data) ?: return@collect
                     // Handle off the collector so a long relay never blocks scanning.
                     scope.launch { handleEnvelope(envelope, raw.sourceId) }
@@ -337,6 +379,11 @@ class GossipEngine(
         } catch (_: IllegalArgumentException) {
             throw IllegalArgumentException("not a valid AlertV2 body")
         }
+        val isNormalization = payload.category == AlertV2.CATEGORY_NORMALIZATION
+        val now = nowSeconds()
+        if (isNormalization) {
+            store.resolveAllActive(now)
+        }
         store.upsertHistory(
             AlertHistoryRecord(
                 alertId = payload.alertId,
@@ -348,8 +395,8 @@ class GossipEngine(
                 text = payload.text,
                 senderName = localDevice().name,
                 durationMin = payload.durationMin,
-                status = AlertHistoryRecord.STATUS_ACTIVE,
-                updatedAt = nowSeconds(),
+                status = if (isNormalization) AlertHistoryRecord.STATUS_RESOLVED else AlertHistoryRecord.STATUS_ACTIVE,
+                updatedAt = now,
             ),
         )
         return queue.enqueue(
@@ -392,6 +439,7 @@ class GossipEngine(
             EnvelopeV2.TYPE_PRESENCE -> handlePresence(parsed.body, sourceId)
             EnvelopeV2.TYPE_ALERT -> handleAlert(parsed.body, parsed.hops, sourceId)
             EnvelopeV2.TYPE_MESSAGE -> handleMessage(parsed.body, parsed.hops, sourceId)
+            EnvelopeV2.TYPE_ACK -> handleAck(parsed.body, parsed.hops, sourceId)
         }
     }
 
@@ -408,6 +456,11 @@ class GossipEngine(
             PresenceRecord.decode(body)
         } catch (_: IllegalArgumentException) {
             return // malformed → drop
+        }
+        val myPub = localDevice().x25519Pub
+        if (myPub != null && record.x25519Pub != null && myPub.contentEquals(record.x25519Pub)) {
+            registry.removeScanEntry(sourceId)
+            return
         }
         val verified = record.pubKeyEd25519 != null &&
             record.signature != null &&
@@ -446,9 +499,14 @@ class GossipEngine(
             receivedAt = nowSeconds(),
             hops = hops,
         )
+        val isNormalization = payload.category == AlertV2.CATEGORY_NORMALIZATION
+        val now = nowSeconds()
+        if (isNormalization) {
+            store.resolveAllActive(now)
+        }
         // INSERT OR REPLACE: a revision overwrites the stored payload.
         store.insertAlert(received)
-        if (!known) store.markSeen(payload.alertId, nowSeconds())
+        if (!known) store.markSeen(payload.alertId, now)
         store.upsertHistory(
             AlertHistoryRecord(
                 alertId = payload.alertId,
@@ -460,8 +518,8 @@ class GossipEngine(
                 text = payload.text,
                 senderName = registry.nameFor(sourceId),
                 durationMin = payload.durationMin,
-                status = AlertHistoryRecord.STATUS_ACTIVE,
-                updatedAt = nowSeconds(),
+                status = if (isNormalization) AlertHistoryRecord.STATUS_RESOLVED else AlertHistoryRecord.STATUS_ACTIVE,
+                updatedAt = now,
             ),
         )
         onAlert(received)
@@ -517,33 +575,93 @@ class GossipEngine(
             ?: return // not addressed to us (or bad key) → discard silently
         val fingerprint = x25519Fingerprint(msg.senderPub)
         val sentAtMs = nowMs()
-        messageStore.insertMessage(
-            MessageRecord(
-                id = 0, // SQL assigns; ignored by the in-memory store too
-                peerFingerprint = fingerprint,
-                peerName = registry.nameFor(sourceId) ?: fingerprint,
-                direction = MessageRecord.DIR_IN,
-                text = text,
-                sentAtMs = sentAtMs,
-                readAtMs = null,
-            ),
-        )
+        val isTracerTelemetry = TracerMarker.isTracerTelemetry(text)
+        if (!isTracerTelemetry) {
+            messageStore.insertMessage(
+                MessageRecord(
+                    id = 0, // SQL assigns; ignored by the in-memory store too
+                    peerFingerprint = fingerprint,
+                    peerName = registry.nameForFingerprint(fingerprint)
+                        ?: registry.nameFor(sourceId)
+                        ?: fingerprint,
+                    direction = MessageRecord.DIR_IN,
+                    text = text,
+                    sentAtMs = sentAtMs,
+                    readAtMs = null,
+                ),
+            )
+        }
         onMessage(fingerprint, text, sentAtMs)
+
+        if (!isTracerTelemetry) {
+            // Emit a lightweight delivery ACK so the sender can upgrade status to DELIVERED.
+            val ackEnvelope = EnvelopeV2.wrap(EnvelopeV2.TYPE_ACK, hops = 0, encodeAck(msg.msgId))
+            seenAcks += msg.msgId
+            queue.enqueue(
+                TransmissionKind.RELAY,
+                "ack ${msg.msgId.toString(16).take(6)}",
+                ackEnvelope,
+                durationMs = 3_000,
+            )
+        }
+    }
+
+    private suspend fun handleAck(body: ByteArray, hops: Int, sourceId: String) {
+        val msgId = decodeAck(body) ?: return
+        if (msgId in seenAcks) return
+        seenAcks += msgId
+        if (hops < config.maxMessageHops && relayedAcks.getOrPut(msgId) { mutableSetOf() }.add(sourceId)) {
+            queue.enqueue(
+                TransmissionKind.RELAY,
+                "ack ${msgId.toString(16).take(6)}",
+                EnvelopeV2.wrap(EnvelopeV2.TYPE_ACK, hops + 1, body),
+                durationMs = 2_500,
+            )
+        }
+        onMessageAck(msgId)
+    }
+
+    private fun encodeAck(msgId: Long): ByteArray = ByteArray(8).also { out ->
+        var v = msgId
+        for (i in 0 until 8) {
+            out[i] = (v and 0xFF).toByte()
+            v = v ushr 8
+        }
+    }
+
+    private fun decodeAck(bytes: ByteArray): Long? {
+        if (bytes.size != 8) return null
+        var v = 0L
+        for (i in 0 until 8) {
+            v = v or ((bytes[i].toLong() and 0xFF) shl (8 * i))
+        }
+        return v
     }
 
     private fun shouldRelayMessage(msgId: Long, sourceId: String): Boolean =
         relayedMessages.getOrPut(msgId) { mutableSetOf() }.add(sourceId)
 
     /** Broadcast one envelope over [durationMs], reporting chunk progress. */
-    private suspend fun broadcastEnvelope(envelope: ByteArray, durationMs: Long, jobId: Long? = null) {
+    private suspend fun broadcastEnvelope(
+        envelope: ByteArray,
+        durationMs: Long,
+        jobId: Long? = null,
+        minRounds: Int = 1,
+    ) {
         broadcastActive = true
+        // Audit cause #8: a broadcast is traffic — restore the fast interval
+        // BEFORE the first chunk (at an idle interval the controller would
+        // collapse consecutive chunks into one transmission and break the
+        // receiver's fragment assembly), and restart the idle clock after.
+        advertiseScheduler.onTraffic(nowMs())
+        applyAdvertiseInterval()
         try {
             val chunks = Fragmenter.fragment(envelope)
             // One full slice per chunk: the controller samples advertising
             // data once per interval (~100 ms), so back-to-back updates
             // collapse into a single transmitted chunk and the receiver
             // could never reassemble the envelope (verified on hardware).
-            val rounds = maxOf(1, (durationMs / (chunks.size * config.sliceIntervalMs)).toInt())
+            val rounds = maxOf(minRounds, (durationMs / (chunks.size * config.sliceIntervalMs)).toInt())
             val totalSlices = rounds * chunks.size
             var sent = 0
             repeat(rounds) {
@@ -556,8 +674,14 @@ class GossipEngine(
             }
         } finally {
             broadcastActive = false
+            advertiseScheduler.onTraffic(nowMs()) // idle clock restarts post-broadcast
             publishHealth() // audit fix 1: advertising state is near-live
         }
+    }
+
+    /** Audit cause #8 — push the scheduler's interval to the transport. */
+    private suspend fun applyAdvertiseInterval() {
+        transport.applyAdvertisingIntervalMs(advertiseScheduler.intervalMs(nowMs()))
     }
 
     /**
@@ -572,34 +696,52 @@ class GossipEngine(
      * peers simply see an unverified peer, nothing is dropped.
      */
     private suspend fun sendPresence() {
+        val now = nowMs()
         val device = localDevice()
-        var record = PresenceRecord(
-            name = device.name,
-            role = device.role,
-            versionMajor = device.versionMajor,
-            versionMinor = device.versionMinor,
-            versionPatch = device.versionPatch,
-            x25519Pub = device.x25519Pub, // P4b: +32 o when available
-        )
-        val seed = device.ed25519Priv
-        if (device.pubKeyEd25519 != null && seed != null && ed25519Sign != null) {
-            val timestampSec = nowSeconds() and 0xFFFF_FFFFL
-            val signed = record.copy(
-                pubKeyEd25519 = device.pubKeyEd25519,
-                timestampSec = timestampSec,
+        val cacheKey = buildString {
+            append(device.name).append('|')
+            append(device.role).append('|')
+            append(device.versionMajor).append('.').append(device.versionMinor).append('.').append(device.versionPatch).append('|')
+            append(device.x25519Pub?.contentHashCode() ?: 0).append('|')
+            append(device.pubKeyEd25519?.contentHashCode() ?: 0)
+        }
+        val cached = cachedPresenceEnvelope
+        val envelope = if (cached != null && cachedPresenceKey == cacheKey && now - cachedPresenceAtMs < 60_000L) {
+            cached
+        } else {
+            var record = PresenceRecord(
+                name = device.name,
+                role = device.role,
+                versionMajor = device.versionMajor,
+                versionMinor = device.versionMinor,
+                versionPatch = device.versionPatch,
+                x25519Pub = device.x25519Pub, // P4b: +32 o when available
             )
-            val signature = runCatching {
-                ed25519Sign(seed, PresenceRecord.signaturePayload(signed))
-            }.getOrNull()
-            if (signature != null && signature.size == PresenceRecord.SIGNATURE_SIZE) {
-                record = signed.copy(signature = signature)
+            val seed = device.ed25519Priv
+            if (device.pubKeyEd25519 != null && seed != null && ed25519Sign != null) {
+                val timestampSec = nowSeconds() and 0xFFFF_FFFFL
+                val signed = record.copy(
+                    pubKeyEd25519 = device.pubKeyEd25519,
+                    timestampSec = timestampSec,
+                )
+                val signature = runCatching {
+                    ed25519Sign(seed, PresenceRecord.signaturePayload(signed))
+                }.getOrNull()
+                if (signature != null && signature.size == PresenceRecord.SIGNATURE_SIZE) {
+                    record = signed.copy(signature = signature)
+                }
+            }
+            EnvelopeV2.wrap(
+                EnvelopeV2.TYPE_PRESENCE,
+                hops = 0,
+                PresenceRecord.encode(record),
+            ).also {
+                cachedPresenceEnvelope = it
+                cachedPresenceKey = cacheKey
+                cachedPresenceAtMs = now
             }
         }
-        val envelope = EnvelopeV2.wrap(
-            EnvelopeV2.TYPE_PRESENCE,
-            hops = 0,
-            PresenceRecord.encode(record),
-        )
-        broadcastEnvelope(envelope, config.presenceBroadcastMs)
+        lastPresenceSentAtMs = now
+        broadcastEnvelope(envelope, config.presenceBroadcastMs, minRounds = 3)
     }
 }

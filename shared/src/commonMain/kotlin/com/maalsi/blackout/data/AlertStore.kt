@@ -83,6 +83,9 @@ interface AlertStore {
 
     /** Update only the status (resolve/expire actions). */
     suspend fun setHistoryStatus(alertId: Long, status: String, updatedAt: Long)
+
+    /** Mark every currently active history row as resolved (e.g. on Normalization). */
+    suspend fun resolveAllActive(updatedAt: Long)
 }
 
 /** In-memory [AlertStore] for unit tests — no SQLDelight/Android required. */
@@ -125,6 +128,17 @@ class InMemoryAlertStore : AlertStore {
     override suspend fun setHistoryStatus(alertId: Long, status: String, updatedAt: Long) {
         historyRows[alertId]?.let {
             historyRows[alertId] = it.copy(status = status, updatedAt = updatedAt)
+        }
+    }
+
+    override suspend fun resolveAllActive(updatedAt: Long) {
+        historyRows.entries.forEach { (id, row) ->
+            if (row.status == AlertHistoryRecord.STATUS_ACTIVE) {
+                historyRows[id] = row.copy(
+                    status = AlertHistoryRecord.STATUS_RESOLVED,
+                    updatedAt = updatedAt,
+                )
+            }
         }
     }
 }

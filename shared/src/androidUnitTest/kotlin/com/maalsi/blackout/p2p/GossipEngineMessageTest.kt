@@ -298,4 +298,92 @@ class GossipEngineMessageTest {
 
         assertEquals(0, engine.relayCount) // PRESENCE is never relayed
     }
+
+    @Test
+    fun decryptedMessageEmitsAckAndSenderReceivesAckCallback() = runTest {
+        val receiverEngine = engine()
+        receiverEngine.start(backgroundScope)
+
+        val ackedMsgIds = mutableListOf<Long>()
+        val senderTransport = FakeTransport()
+        val senderEngine = GossipEngine(
+            transport = senderTransport,
+            store = InMemoryAlertStore(),
+            verifier = DemoSigningKeys.PINNED_V2_VERIFIER,
+            nowSeconds = { nowSec },
+            nowMs = { nowMillis },
+            onAlert = { },
+            localDevice = { LocalDevice(name = "ALICE") },
+            config = GossipConfig(presenceIntervalMs = 3_600_000),
+            onMessageAck = { ackedMsgIds += it },
+        )
+        senderEngine.start(backgroundScope)
+
+        val msgId = 0x1234_5678_9ABC_DEF0L
+        val body = MessageCrypto.encrypt(alicePriv, bobPubOf(), msgId, "ping ack")
+        aliceEnvelope(body, hops = 0, sourceId = "PEER-ALICE")
+        settle()
+
+        // Receiver must have emitted a TYPE_ACK envelope in transport.sentChunks.
+        val ackEnvelopes = Fragmenter.fragment(ByteArray(0)) // unused, inspect sentChunks via FragmentAssembler
+        val asm = FragmentAssembler(10_000) { nowMillis }
+        val completed = transport.sentChunks.mapNotNull { asm.offer("BOB", it) }
+        val ackEnv = completed.firstOrNull { EnvelopeV2.unwrap(it)?.type == EnvelopeV2.TYPE_ACK }
+        assertNotNull(ackEnv, "receiver must emit a TYPE_ACK envelope after decrypting")
+
+        // Feed that ACK envelope to senderEngine → onMessageAck must fire with msgId.
+        senderTransport.emitEnvelope(ackEnv, "PEER-BOB")
+        settle()
+        assertEquals(listOf(msgId), ackedMsgIds)
+    }
+
+    @Test
+    fun tracerTelemetryIsRelayedAndNotifiedWithoutMessageStoreInsertOrAck() = runTest {
+        val engine = engine()
+        engine.start(backgroundScope)
+        nowMillis = 7_000L
+
+        val tracerPayload = "[TRC]v2|49.3827|1.0747|1797498566"
+        val body = MessageCrypto.encrypt(alicePriv, bobPubOf(), 0x5566, tracerPayload)
+        aliceEnvelope(body, hops = 0, sourceId = "PEER-ALICE")
+        settle()
+
+        val fingerprint = x25519Fingerprint(alicePub)
+        assertTrue(messageStore.thread(fingerprint).isEmpty(), "la télémétrie Tracer ne doit pas polluer le fil de messages")
+        assertEquals(listOf(Triple(fingerprint, tracerPayload, 7_000L)), notified)
+
+        val relayed = relayedEnvelope(body)
+        assertNotNull(relayed, "la télémétrie Tracer doit tout de même être relayée")
+        val unwrappedRelay = assertNotNull(EnvelopeV2.unwrap(relayed))
+        assertEquals(EnvelopeV2.TYPE_MESSAGE, unwrappedRelay.type)
+        assertEquals(1, unwrappedRelay.hops)
+
+        val asm = FragmentAssembler(10_000) { nowMillis }
+        val completed = transport.sentChunks.mapNotNull { asm.offer("BOB", it) }
+        val ackEnv = completed.firstOrNull { EnvelopeV2.unwrap(it)?.type == EnvelopeV2.TYPE_ACK }
+        assertNull(ackEnv, "la télémétrie Tracer ne doit pas émettre de TYPE_ACK")
+    }
+
+    @Test
+    fun manualLocationShareIsStoredNotifiedAndAcked() = runTest {
+        val engine = engine()
+        engine.start(backgroundScope)
+        nowMillis = 8_000L
+
+        val manualPayload = "[LOC]v2|49.3827|1.0747|1797498566"
+        val body = MessageCrypto.encrypt(alicePriv, bobPubOf(), 0x7788, manualPayload)
+        aliceEnvelope(body, hops = 0, sourceId = "PEER-ALICE")
+        settle()
+
+        val fingerprint = x25519Fingerprint(alicePub)
+        val thread = messageStore.thread(fingerprint)
+        assertEquals(1, thread.size)
+        assertEquals(manualPayload, thread[0].text)
+        assertEquals(listOf(Triple(fingerprint, manualPayload, 8_000L)), notified)
+
+        val asm = FragmentAssembler(10_000) { nowMillis }
+        val completed = transport.sentChunks.mapNotNull { asm.offer("BOB", it) }
+        val ackEnv = completed.firstOrNull { EnvelopeV2.unwrap(it)?.type == EnvelopeV2.TYPE_ACK }
+        assertNotNull(ackEnv, "un partage manuel de position doit émettre un TYPE_ACK")
+    }
 }

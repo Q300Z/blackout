@@ -91,3 +91,8 @@ setHistoryStatus:
 UPDATE alert_history
 SET status = :status, updatedAt = :updatedAt
 WHERE alertId = :alertId;
+
+resolveAllActiveHistory:
+UPDATE alert_history
+SET status = :resolvedStatus, updatedAt = :updatedAt
+WHERE status = :activeStatus;

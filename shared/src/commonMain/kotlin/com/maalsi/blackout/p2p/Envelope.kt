@@ -72,7 +72,7 @@ class FragmentAssembler(
     private class Partial(
         var total: Int,
         val slices: MutableMap<Int, ByteArray>,
-        val firstSeenAt: Long,
+        var firstSeenAt: Long,
     )
 
     private val partials = mutableMapOf<String, Partial>()
@@ -86,13 +86,17 @@ class FragmentAssembler(
         val seq = chunk[1].toInt() and 0xFF
         if (total == 0 || total > Fragmenter.MAX_TOTAL || seq >= total) return null
 
+        val slice = chunk.copyOfRange(Fragmenter.HEADER_SIZE, chunk.size)
         val partial = partials.getOrPut(sourceId) { Partial(total, mutableMapOf(), now) }
-        if (partial.total != total) {
-            // Different in-flight message from the same source: restart.
+        val staleTrailingRestart = seq == 0 && 0 !in partial.slices && (total - 1) in partial.slices
+        val differentSlice = partial.slices[seq]?.let { !it.contentEquals(slice) } == true
+        if (partial.total != total || staleTrailingRestart || differentSlice) {
+            // New burst or different in-flight message from the same source: restart cleanly.
             partial.slices.clear()
+            partial.firstSeenAt = now
         }
         partial.total = total
-        partial.slices[seq] = chunk.copyOfRange(Fragmenter.HEADER_SIZE, chunk.size)
+        partial.slices[seq] = slice
 
         if (partial.slices.size == partial.total) {
             partials.remove(sourceId)

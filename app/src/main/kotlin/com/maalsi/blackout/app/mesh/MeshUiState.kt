@@ -52,6 +52,10 @@ object MeshUiState {
     private val _messagesChanged = MutableStateFlow(0L)
     val messagesChanged: StateFlow<Long> = _messagesChanged.asStateFlow()
 
+    /** Bumped on any alert publish/receive/resolve so Home & AlertsCenter refresh immediately. */
+    private val _alertsChanged = MutableStateFlow(0L)
+    val alertsChanged: StateFlow<Long> = _alertsChanged.asStateFlow()
+
     /**
      * P4b: transient send error ("Peer key unknown…"), consumed by the
      * Thread screen as a banner; the service clears it after a few seconds.
@@ -101,6 +105,7 @@ object MeshUiState {
 
     fun publishAlert(alert: ReceivedAlert) {
         _sessionAlerts.value = (listOf(alert) + _sessionAlerts.value).take(20)
+        bumpAlerts()
     }
 
     fun publishQueue(items: List<TransmissionItem>) {
@@ -114,6 +119,10 @@ object MeshUiState {
 
     fun bumpMessages() {
         _messagesChanged.value += 1
+    }
+
+    fun bumpAlerts() {
+        _alertsChanged.value += 1
     }
 
     fun publishMessageError(message: String?) {

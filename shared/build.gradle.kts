@@ -45,8 +45,12 @@ kotlin {
             implementation("app.cash.sqldelight:runtime:2.4.1")
         }
         androidMain.dependencies {
-            // P2 only: runtime BLE permission handling for Kable.
-            implementation("com.juul.kable:kable-default-permissions:0.46.1")
+            // NB: kable-default-permissions was REMOVED — it is a manifest-only
+            // artifact whose ACCESS_FINE_LOCATION carries maxSdkVersion=30, and
+            // the manifest merger kept that cap over our own uncapped declaration.
+            // Result: fine location was never grantable on API 31+ → the tracer
+            // (GPS) was dead on modern devices. Permissions are now declared by
+            // the app manifest itself (see app/src/main/AndroidManifest.xml).
             // P2: Android SQLite driver for BlackoutDb + Ed25519 (BouncyCastle).
             implementation("app.cash.sqldelight:android-driver:2.4.1")
             implementation("org.bouncycastle:bcprov-jdk18on:1.87")

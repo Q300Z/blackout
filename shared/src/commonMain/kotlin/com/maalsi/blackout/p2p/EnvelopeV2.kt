@@ -35,8 +35,11 @@ object EnvelopeV2 {
     /** Private 1-à-1 message ([MessageBody] wire form, P4b — docs/P4B-PLAN.md §3). */
     const val TYPE_MESSAGE: Int = 0x03
 
+    /** Delivery acknowledgement for a decrypted private message (8-byte msgId LE). */
+    const val TYPE_ACK: Int = 0x04
+
     fun wrap(type: Int, hops: Int, body: ByteArray): ByteArray {
-        require(type == TYPE_ALERT || type == TYPE_PRESENCE || type == TYPE_MESSAGE) {
+        require(type == TYPE_ALERT || type == TYPE_PRESENCE || type == TYPE_MESSAGE || type == TYPE_ACK) {
             "bad envelope type $type"
         }
         require(hops in 0..255) { "bad hop count $hops" }
@@ -56,7 +59,7 @@ object EnvelopeV2 {
         if (bytes.size < HEADER_SIZE + 1) return null
         if (bytes[0].toInt() and 0xFF != VERSION) return null
         val type = bytes[1].toInt() and 0xFF
-        if (type != TYPE_ALERT && type != TYPE_PRESENCE && type != TYPE_MESSAGE) return null
+        if (type != TYPE_ALERT && type != TYPE_PRESENCE && type != TYPE_MESSAGE && type != TYPE_ACK) return null
         return EnvelopeV2Body(
             type = type,
             hops = bytes[2].toInt() and 0xFF,

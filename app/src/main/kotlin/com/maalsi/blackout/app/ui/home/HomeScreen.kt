@@ -42,9 +42,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
@@ -61,13 +64,12 @@ import com.maalsi.blackout.p2p.AlertTemplates
 @Composable
 fun HomeScreen(navController: NavHostController) {
     val peers by MeshUiState.registry.collectAsState()
-    val sessionAlerts by MeshUiState.sessionAlerts.collectAsState()
+    val alertsVersion by MeshUiState.alertsChanged.collectAsState()
 
     // Real grid state: ACTIVE alerts in the SQLDelight history — same source
     // AlertsCenterScreen renders its banner from. Re-queried on every inbound
-    // alert (trigger) and every resume; resolutions are not pushed so the
-    // resume re-query keeps the list honest.
-    val activeAlerts = rememberActiveAlerts(sessionAlerts.size)
+    // alert / resolve (alertsVersion) and every resume.
+    val activeAlerts = rememberActiveAlerts(alertsVersion)
 
     // "Get ready step by step" progression: kit checklist + quiz best score +
     // guide sections read, from the local ProgressStore (re-read on resume).
@@ -171,13 +173,8 @@ private fun HomeHeader(activeAlerts: Int, onScheduleClick: () -> Unit) {
 @Composable
 private fun GridStatusBanner(latest: AlertHistoryRecord?, onClick: () -> Unit) {
     val alerting = latest != null
-    val message = if (latest == null) {
-        null
-    } else {
-        val text = latest.text ?: AlertTemplates.textFor(latest.textRef)
-        if (text.length > BANNER_MESSAGE_MAX) text.take(BANNER_MESSAGE_MAX).trimEnd() + "…"
-        else text
-    }
+    val message = latest?.let { it.text ?: AlertTemplates.textFor(it.textRef) }
+    val statusColor = if (alerting) BlackoutColors.Accent else BlackoutColors.Success
     MaalsiCard(
         modifier = Modifier.clickable(onClick = onClick),
         withBorder = true,
@@ -189,30 +186,25 @@ private fun GridStatusBanner(latest: AlertHistoryRecord?, onClick: () -> Unit) {
             Box(
                 modifier = Modifier
                     .size(12.dp)
-                    .background(
-                        if (alerting) BlackoutColors.Primary else BlackoutColors.Success,
-                        CircleShape,
-                    ),
+                    .background(statusColor, CircleShape),
             )
-            Row(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Grid status: ",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = BlackoutColors.Text,
-                )
-                Text(
-                    text = if (latest == null) "Normal" else categoryLabel(latest.category),
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    color = if (alerting) BlackoutColors.Primary else BlackoutColors.Success,
-                )
-                Text(
-                    text = if (message == null) " — no active alerts" else " — $message",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = BlackoutColors.TextMuted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                text = buildAnnotatedString {
+                    withStyle(SpanStyle(color = BlackoutColors.Text)) {
+                        append("Grid status: ")
+                    }
+                    withStyle(SpanStyle(color = statusColor, fontWeight = FontWeight.Medium)) {
+                        append(if (latest == null) "Normal" else categoryLabel(latest.category))
+                    }
+                    withStyle(SpanStyle(color = BlackoutColors.TextMuted)) {
+                        append(if (message == null) " — no active alerts" else " — $message")
+                    }
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = "Open alerts",
@@ -230,8 +222,6 @@ private fun categoryLabel(category: Int): String = when (category) {
     3 -> "Normalization"
     else -> "Alert"
 }
-
-private const val BANNER_MESSAGE_MAX = 60
 
 /**
  * "Get ready step by step" — the interactive progression card: global bar

@@ -26,6 +26,10 @@ enum class TransmissionKind {
  *  RELAY items stay in RELAYING while they rebroadcast (hop+1, ~12 s). */
 enum class TransmissionState { QUEUED, BROADCASTING, RELAYING, DONE, FAILED }
 
+/** Terminal states: the job is finished and its envelope can be evicted. */
+val TransmissionState.isTerminal: Boolean
+    get() = this == TransmissionState.DONE || this == TransmissionState.FAILED
+
 /**
  * F7b — durability hook for the transmission queue. Jobs in a NON-terminal
  * state (QUEUED / BROADCASTING / RELAYING) are persisted through this hook so
@@ -92,6 +96,9 @@ class TransmissionJob(
     var attempts: Int = 0,
     /** F7b: mirrors the visible item's state — drives the persistence filter. */
     var state: TransmissionState = TransmissionState.QUEUED,
+    /** Review §7.6: when the job reached a terminal state (0 = still active)
+     *  — drives the age-based eviction of DONE/FAILED jobs. */
+    var endedAtMs: Long = 0,
 )
 
 /**
@@ -179,15 +186,16 @@ class TransmissionQueue(
     suspend fun complete(id: Long) {
         busy = false
         val now = nowMs()
-        mutex.withLock { jobs[id]?.state = TransmissionState.DONE }
+        mutex.withLock { jobs[id]?.apply { state = TransmissionState.DONE; endedAtMs = now } }
         update(id) { it.copy(state = TransmissionState.DONE, endedAtMs = now) }
         persistSnapshot()
     }
 
     suspend fun fail(id: Long) {
         busy = false
-        mutex.withLock { jobs[id]?.state = TransmissionState.FAILED }
-        update(id) { it.copy(state = TransmissionState.FAILED, endedAtMs = nowMs()) }
+        val now = nowMs()
+        mutex.withLock { jobs[id]?.apply { state = TransmissionState.FAILED; endedAtMs = now } }
+        update(id) { it.copy(state = TransmissionState.FAILED, endedAtMs = now) }
         persistSnapshot()
     }
 
@@ -239,26 +247,59 @@ class TransmissionQueue(
     }
 
     /**
-     * Evict the oldest non-visible jobs once the store exceeds [MAX_JOBS]:
-     * jobs hold their whole envelope (ByteArray), and on a chatty mesh the
-     * epidemic RELAY items alone would grow the map unbounded. Jobs still
-     * visible in the UI (≤ [MAX_VISIBLE]) are never evicted, so retry keeps
-     * working for anything the user can see. Callers must hold [mutex].
+     * Review §7 point 6 — terminal-job eviction. Jobs hold their whole
+     * envelope (ByteArray); on a chatty mesh the epidemic RELAY items alone
+     * would grow the map unbounded. Policy:
+     *  - DONE/FAILED jobs older than [TERMINAL_RETENTION_MS] are evicted
+     *    (age-based), and their visible item goes with them so the UI and the
+     *    retry path stay consistent;
+     *  - beyond [MAX_JOBS] retained jobs, the OLDEST terminal jobs are evicted
+     *    first (cap-based);
+     *  - ACTIVE jobs (QUEUED / BROADCASTING / RELAYING) are NEVER evicted —
+     *    they hold work that has not run yet; the queue drains one advertiser
+     *    at a time, so the active set stays small in practice.
+     * Callers must hold [mutex].
      */
     private fun evictOldJobsLocked() {
-        if (jobs.size <= MAX_JOBS) return
-        val visibleIds = _items.value.map { it.id }.toSet()
-        for (id in jobs.keys.filter { it !in visibleIds }.sorted()) {
-            if (jobs.size <= MAX_JOBS) break
-            jobs.remove(id)
+        val now = nowMs()
+        // 1) Age-based: terminal jobs past the retention window.
+        val expiredTerminal = jobs.values
+            .filter { it.state.isTerminal && now - it.endedAtMs > TERMINAL_RETENTION_MS }
+        if (expiredTerminal.isNotEmpty()) {
+            evictLocked(expiredTerminal)
+        }
+        // 2) Cap-based: oldest terminal jobs first, never active ones.
+        if (jobs.size > MAX_JOBS) {
+            val oldestTerminal = jobs.values
+                .filter { it.state.isTerminal }
+                .sortedBy { it.endedAtMs }
+            evictLocked(oldestTerminal.take(jobs.size - MAX_JOBS))
         }
     }
+
+    /** Remove [victims] from the job store and from the visible list. */
+    private fun evictLocked(victims: List<TransmissionJob>) {
+        if (victims.isEmpty()) return
+        val victimIds = victims.map { it.id }.toSet()
+        for (id in victimIds) jobs.remove(id)
+        _items.value = _items.value.filterNot { it.id in victimIds }
+    }
+
+    /**
+     * Test hook (review §7.6): ids of the jobs currently retained, oldest
+     * first — lets unit tests assert the eviction policy without reaching
+     * into the private store.
+     */
+    suspend fun retainedJobs(): List<Long> = mutex.withLock { jobs.keys.sorted() }
 
     companion object {
         /** Keep the queue UI short: newest 20 items. */
         const val MAX_VISIBLE = 20
 
-        /** Hard cap on retained jobs (envelope payloads); oldest evicted first. */
+        /** Hard cap on retained jobs (envelope payloads); oldest terminal evicted first. */
         const val MAX_JOBS = 100
+
+        /** Review §7.6: DONE/FAILED jobs are evicted after 24 h. */
+        const val TERMINAL_RETENTION_MS = 24 * 3_600_000L
     }
 }

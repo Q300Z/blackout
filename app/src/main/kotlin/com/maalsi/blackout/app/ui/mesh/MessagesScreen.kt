@@ -44,6 +44,7 @@ import com.maalsi.blackout.app.theme.BlackoutColors
 import com.maalsi.blackout.app.theme.ScreenBackground
 import com.maalsi.blackout.app.ui.common.MaalsiCard
 import com.maalsi.blackout.data.ConversationSummary
+import com.maalsi.blackout.data.TracerMarker
 
 /**
  * P4b — Messages (mockup .stitch/designs/messages-list.html): the
@@ -145,8 +146,13 @@ private fun ConversationRow(summary: ConversationSummary, onOpen: () -> Unit) {
                     color = BlackoutColors.TextMuted,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val preview = if (TracerMarker.parse(summary.lastText) != null) {
+                        "Shared location"
+                    } else {
+                        summary.lastText
+                    }
                     Text(
-                        text = summary.lastText,
+                        text = preview,
                         style = MaterialTheme.typography.bodySmall,
                         color = BlackoutColors.TextMuted,
                         maxLines = 1,

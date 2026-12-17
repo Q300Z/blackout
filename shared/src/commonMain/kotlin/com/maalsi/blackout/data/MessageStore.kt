@@ -34,6 +34,8 @@ data class MessageRecord(
         const val STATUS_PENDING: Int = 0
         const val STATUS_SENT: Int = 1
         const val STATUS_FAILED: Int = 2
+        const val STATUS_WAITING_PEER: Int = 3
+        const val STATUS_DELIVERED: Int = 4
     }
 }
 
@@ -68,10 +70,13 @@ interface MessageStore {
     suspend fun markRead(peerFingerprint: String, readAtMs: Long)
 
     /**
-     * F6: set the transmission status of one OUT row (PENDING → SENT|FAILED),
-     * driven by the transmission queue outcome. No-op for unknown ids.
+     * F6: set the transmission status of one OUT row (PENDING → SENT|FAILED|DELIVERED),
+     * driven by the transmission queue outcome or ACK. No-op for unknown ids.
      */
     suspend fun setStatus(id: Long, status: Int)
+
+    /** Outbound rows for [peerFingerprint] matching [status], oldest first. */
+    suspend fun outboxForPeer(peerFingerprint: String, status: Int): List<MessageRecord>
 
     /** Test/debug helper: wipe the table. */
     suspend fun clear()
@@ -129,6 +134,13 @@ class InMemoryMessageStore : MessageStore {
         val i = rows.indexOfFirst { it.id == id }
         if (i >= 0) rows[i] = rows[i].copy(status = status)
     }
+
+    override suspend fun outboxForPeer(peerFingerprint: String, status: Int): List<MessageRecord> =
+        rows.filter {
+            it.peerFingerprint == peerFingerprint &&
+                it.direction == MessageRecord.DIR_OUT &&
+                it.status == status
+        }.sortedWith(compareBy<MessageRecord> { it.sentAtMs }.thenBy { it.id })
 
     override suspend fun clear() {
         rows.clear()

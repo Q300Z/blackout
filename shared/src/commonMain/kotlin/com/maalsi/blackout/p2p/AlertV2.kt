@@ -72,6 +72,9 @@ data class AlertV2(
 
         /** Minimum encoded size: fixed prefix + signature, nothing optional. */
         const val MIN_SIZE: Int = FIXED_SIZE + SIGNATURE_SIZE // 87
+
+        /** Category code for return-to-normal alerts (auto-resolves active alerts). */
+        const val CATEGORY_NORMALIZATION: Int = 3
     }
 
     val hasFreeText: Boolean get() = text != null

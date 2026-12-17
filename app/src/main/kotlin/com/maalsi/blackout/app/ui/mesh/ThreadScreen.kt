@@ -11,11 +11,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -23,9 +29,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.BluetoothDisabled
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Place
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,9 +49,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -52,8 +64,8 @@ import com.maalsi.blackout.app.data.AppStores
 import com.maalsi.blackout.data.TracerMarker
 import com.maalsi.blackout.app.mesh.MeshService
 import com.maalsi.blackout.app.mesh.MeshUiState
+import com.maalsi.blackout.app.navigation.Routes
 import com.maalsi.blackout.app.theme.BlackoutColors
-import androidx.compose.ui.graphics.Color
 import com.maalsi.blackout.app.theme.ScreenBackground
 import com.maalsi.blackout.data.MessageRecord
 import com.maalsi.blackout.p2p.x25519Fingerprint
@@ -132,6 +144,9 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
     val peerName = peerEntry?.name
         ?: messages.lastOrNull { it.peerFingerprint == peerFingerprint }?.peerName
         ?: "Unknown device"
+    val peerConnected = peerEntry != null
+    val canSend = input.isNotBlank()
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     // Opening a thread marks everything read + clears any stale error.
     LaunchedEffect(peerFingerprint) {
@@ -143,8 +158,8 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
     LaunchedEffect(version) {
         messages = store.thread(peerFingerprint)
     }
-    // Follow the conversation as it grows.
-    LaunchedEffect(messages.size) {
+    // Follow the conversation as it grows or when the keyboard opens.
+    LaunchedEffect(messages.size, imeVisible) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
     }
     // Auto-dismiss the error banner.
@@ -159,7 +174,9 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .systemBarsPadding(),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
         ) {
             // ---- header ----
             Row(
@@ -257,6 +274,7 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
                     text = "Encrypted messages relay through nearby phones — no internet needed.",
                     style = MaterialTheme.typography.labelSmall,
                     color = BlackoutColors.TextMuted,
+                    textAlign = TextAlign.Center,
                 )
             }
 
@@ -297,8 +315,39 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
                 }
                 messages.forEach { record ->
                     item(key = record.id) {
-                        MessageBubble(record)
+                        MessageBubble(
+                            record = record,
+                            peerName = peerName,
+                            onOpenMap = { lat, lon, label, ts ->
+                                navController.navigate(Routes.locationMap(lat, lon, label, ts))
+                            },
+                        )
                     }
+                }
+            }
+
+            // ---- offline peer banner ----
+            if (!peerConnected) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(BlackoutColors.SurfaceRaised)
+                        .border(1.dp, BlackoutColors.Border)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.BluetoothDisabled,
+                        contentDescription = null,
+                        tint = BlackoutColors.TextMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "$peerName is offline — messages will be sent automatically when reconnected.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BlackoutColors.TextMuted,
+                    )
                 }
             }
 
@@ -318,16 +367,20 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
                     onClick = { requestShareLocation() },
                     enabled = !sharingLocation,
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Place,
-                        contentDescription = "Share current location",
-                        tint = if (sharingLocation) {
-                            BlackoutColors.TextDisabled
-                        } else {
-                            BlackoutColors.TextMuted
-                        },
-                        modifier = Modifier.size(22.dp),
-                    )
+                    if (sharingLocation) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = BlackoutColors.Primary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Place,
+                            contentDescription = "Share current location",
+                            tint = BlackoutColors.TextMuted,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = input,
@@ -339,15 +392,19 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     },
-                    singleLine = true,
+                    singleLine = false,
+                    maxLines = 4,
                     shape = RoundedCornerShape(24.dp),
                     modifier = Modifier.weight(1f),
                 )
                 Box(
                     modifier = Modifier
                         .size(48.dp)
-                        .background(BlackoutColors.Primary, CircleShape)
-                        .clickable {
+                        .background(
+                            if (canSend) BlackoutColors.Primary else BlackoutColors.SurfaceRaised,
+                            CircleShape,
+                        )
+                        .clickable(enabled = canSend) {
                             val text = input.trim()
                             if (text.isNotEmpty()) {
                                 input = ""
@@ -359,7 +416,7 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Send message",
-                        tint = BlackoutColors.OnPrimary,
+                        tint = if (canSend) BlackoutColors.OnPrimary else BlackoutColors.TextDisabled,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -368,15 +425,25 @@ fun ThreadScreen(navController: NavHostController, peerFingerprint: String) {
     }
 }
 
-/** One chat bubble: outgoing right (primary tint), incoming left (raised). */
+/** One chat bubble: outgoing right (primary tint), incoming left (surface + border). */
 @Composable
-private fun MessageBubble(record: MessageRecord) {
+private fun MessageBubble(
+    record: MessageRecord,
+    peerName: String,
+    onOpenMap: (lat: Double, lon: Double, label: String, sentAtMs: Long) -> Unit,
+) {
     val outgoing = record.direction == MessageRecord.DIR_OUT
-    // "[LOC]lat,lon,ts" markers render as a stylized location card, never
-    // as raw text (mockup st_conversation_location.html).
+    // "[LOC]lat,lon,ts" markers render as a stylized location card with mini-map.
     val loc = TracerMarker.parse(record.text)
     if (loc != null) {
-        LocationBubble(record = record, lat = loc.lat, lon = loc.lon, outgoing = outgoing)
+        LocationBubble(
+            record = record,
+            lat = loc.lat,
+            lon = loc.lon,
+            outgoing = outgoing,
+            peerName = peerName,
+            onOpenMap = onOpenMap,
+        )
         return
     }
     val shape = if (outgoing) {
@@ -390,17 +457,15 @@ private fun MessageBubble(record: MessageRecord) {
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth(0.84f)
+                .widthIn(min = 96.dp, max = 300.dp)
                 .background(
-                    if (outgoing) BlackoutColors.Primary.copy(alpha = 0.18f) else BlackoutColors.SurfaceRaised,
+                    if (outgoing) BlackoutColors.Primary.copy(alpha = 0.16f) else BlackoutColors.Surface,
                     shape,
                 )
-                .then(
-                    if (outgoing) {
-                        Modifier.border(1.dp, BlackoutColors.Primary.copy(alpha = 0.35f), shape)
-                    } else {
-                        Modifier
-                    },
+                .border(
+                    1.dp,
+                    if (outgoing) BlackoutColors.Primary.copy(alpha = 0.35f) else BlackoutColors.Border,
+                    shape,
                 )
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
@@ -411,9 +476,8 @@ private fun MessageBubble(record: MessageRecord) {
             )
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .align(if (outgoing) Alignment.End else Alignment.Start)
                     .padding(top = 4.dp),
-                horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -442,15 +506,17 @@ private fun MessageBubble(record: MessageRecord) {
  */
 @Composable
 private fun statusMark(status: Int): Pair<String, Color> = when (status) {
-    MessageRecord.STATUS_PENDING -> " ⏳ sending" to BlackoutColors.TextMuted
+    MessageRecord.STATUS_WAITING_PEER -> " ⏳ queued" to BlackoutColors.TextMuted
+    MessageRecord.STATUS_PENDING -> " ↑ sending" to BlackoutColors.TextMuted
+    MessageRecord.STATUS_SENT -> " ✓ sent" to BlackoutColors.Primary
+    MessageRecord.STATUS_DELIVERED -> " ✓✓ delivered" to BlackoutColors.Success
     MessageRecord.STATUS_FAILED -> " ⚠ failed" to BlackoutColors.Danger
-    else -> " ✓✓ sent" to BlackoutColors.Primary
+    else -> " ✓ sent" to BlackoutColors.Primary
 }
 
 /**
- * "[LOC]" marker rendered as a stylized location card (no real map):
- * orange pin + bold label + "HH:mm" time. Outgoing reads "Location";
- * incoming shows the received coordinates ("48.858, 2.347").
+ * "[LOC]" marker rendered as a location card with an embedded offline mini-map:
+ * tapping opens [LocationMapScreen] with the full interactive map.
  */
 @Composable
 private fun LocationBubble(
@@ -458,59 +524,79 @@ private fun LocationBubble(
     lat: Double,
     lon: Double,
     outgoing: Boolean,
+    peerName: String,
+    onOpenMap: (lat: Double, lon: Double, label: String, sentAtMs: Long) -> Unit,
 ) {
     val shape = RoundedCornerShape(16.dp)
+    val mapLabel = if (outgoing) "Your location" else "$peerName's location"
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
     ) {
-        Row(
+        Column(
             modifier = Modifier
-                .fillMaxWidth(0.84f)
+                .fillMaxWidth(0.78f)
+                .clip(shape)
                 .background(
-                    if (outgoing) BlackoutColors.Primary.copy(alpha = 0.18f) else BlackoutColors.SurfaceRaised,
+                    if (outgoing) BlackoutColors.Primary.copy(alpha = 0.16f) else BlackoutColors.Surface,
                     shape,
                 )
-                .then(
-                    if (outgoing) {
-                        Modifier.border(1.dp, BlackoutColors.Primary.copy(alpha = 0.35f), shape)
-                    } else {
-                        Modifier
-                    },
+                .border(
+                    1.dp,
+                    if (outgoing) BlackoutColors.Primary.copy(alpha = 0.35f) else BlackoutColors.Border,
+                    shape,
                 )
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .clickable { onOpenMap(lat, lon, mapLabel, record.sentAtMs) }
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(
-                imageVector = Icons.Filled.Place,
-                contentDescription = null,
-                tint = BlackoutColors.Accent,
-                modifier = Modifier.size(26.dp),
+            LocationMiniMap(
+                lat = lat,
+                lon = lon,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(112.dp),
             )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (outgoing) {
-                        "Location"
-                    } else {
-                        String.format(Locale.US, "%.3f, %.3f", lat, lon)
-                    },
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                    color = BlackoutColors.Text,
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Place,
+                    contentDescription = null,
+                    tint = BlackoutColors.Accent,
+                    modifier = Modifier.size(20.dp),
                 )
-                Text(
-                    text = clockLabel(record.sentAtMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = BlackoutColors.TextMuted,
-                )
-            }
-            if (outgoing) {
-                val (mark, color) = statusMark(record.status)
-                Text(
-                    text = mark,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = color,
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = mapLabel,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                        color = BlackoutColors.Text,
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.4f, %.4f", lat, lon),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = BlackoutColors.TextMuted,
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = clockLabel(record.sentAtMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BlackoutColors.TextMuted,
+                    )
+                    if (outgoing) {
+                        val (mark, color) = statusMark(record.status)
+                        Text(
+                            text = mark.trim(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = color,
+                        )
+                    }
+                }
             }
         }
     }

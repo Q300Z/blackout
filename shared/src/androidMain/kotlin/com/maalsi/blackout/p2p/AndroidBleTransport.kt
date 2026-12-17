@@ -13,6 +13,7 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
+import com.juul.kable.Filter
 import com.juul.kable.Scanner
 import com.juul.kable.UnmetRequirementException
 import kotlinx.coroutines.CompletableDeferred
@@ -53,16 +54,14 @@ object MeshUuid {
  * [BleTransport] docstring and docs/DEMO-P2.md):
  *
  * - **Inbound (scan)** — Kable [Scanner] with `SCAN_MODE_LOW_LATENCY`.
- *   Audit fix 5: on API ≤ 35 a native `ScanFilter` on the mesh service UUID
- *   is registered through Kable's `filters { }` DSL — a single natively
- *   filterable predicate becomes a real `ScanFilter` (controller-side
- *   filtering, fewer OEM wakeups/scanner throttling) with no leftover flow
- *   filter. On API 36+ the native path is deliberately NOT used: a
- *   UUID-only service-data filter risks an NPE inside
- *   `ScanFilter.matchesPartialData` when Kable passes `null` data (verified
- *   against the android-36.1 sources), so the mesh filter runs in Kotlin on
- *   `serviceData(MeshUuid)` — the extra advertisements reaching the app
- *   during a 30 s demo window are negligible.
+ *   Registers a native `ScanFilter` on `ServiceData` for [MeshUuid.uuid] with
+ *   a 1-byte zero mask (`data = [0]`, `dataMask = [0]`) through Kable's
+ *   `filters { }` DSL. Because both `data` and `dataMask` are non-null, this
+ *   avoids the `ScanFilter.matchesPartialData` NPE on API 36+ while matching
+ *   every advertisement carrying AD Type `0x16` (Service Data, ≥ 1 byte) for
+ *   the mesh UUID directly in the controller — fewer wakeups and less
+ *   exposure to OEM scan throttling. `.mapNotNull` on `serviceData(MeshUuid)`
+ *   remains as defence in depth.
  *
  * - **Outbound (advertise)** — `android.bluetooth.le.BluetoothLeAdvertiser`
  *   advertising sets; Kable does not implement the GAP advertiser role. One
@@ -102,15 +101,13 @@ class AndroidBleTransport(context: Context) : BleTransport {
         scanSettings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
-        if (Build.VERSION.SDK_INT < 36) {
-            // Audit fix 5: native ScanFilter on the mesh service UUID (API ≤
-            // 35). Kable turns this single natively-filterable predicate into
-            // a real ScanFilter and keeps no flow filter, so filtering moves
-            // into the controller — fewer wakeups and less exposure to OEM
-            // scan throttling. API 36+ keeps the Kotlin filter below (NPE
-            // risk in the platform's service-data matching — see class KDoc).
-            filters {
-                match { services = services + MeshUuid.uuid }
+        filters {
+            match {
+                serviceData = serviceData + Filter.ServiceData(
+                    uuid = MeshUuid.uuid,
+                    data = byteArrayOf(0),
+                    dataMask = byteArrayOf(0),
+                )
             }
         }
     }
@@ -178,6 +175,14 @@ class AndroidBleTransport(context: Context) : BleTransport {
      */
     @Volatile
     private var txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+
+    /**
+     * Audit cause #8 — current controller-side advertising interval (ms),
+     * moved by [applyAdvertisingIntervalMs] between 100 ms (busy mesh) and
+     * 2.5 s (idle duty cycle). Starts at the LOW_LATENCY default.
+     */
+    @Volatile
+    private var currentIntervalMs = 100L
 
     /** Audit fix 1/4 — diagnostics: null while no advertising set is active. */
     override val advertisingTxPowerLevel: Int?
@@ -275,17 +280,47 @@ class AndroidBleTransport(context: Context) : BleTransport {
         object Failed : StartResult
     }
 
-    private fun buildParameters(txPowerLevel: Int): AdvertisingSetParameters {
+    private fun buildParameters(txPowerLevel: Int): AdvertisingSetParameters =
+        buildParameters(txPowerLevel, currentIntervalMs)
+
+    private fun buildParameters(txPowerLevel: Int, intervalMs: Long): AdvertisingSetParameters {
         val builder = AdvertisingSetParameters.Builder()
             .setConnectable(false)
             .setScannable(false)
-            .setInterval(ADVERTISE_INTERVAL_0_625_MS) // 160 * 0.625 ms = 100 ms
+            .setInterval(msToIntervalUnits(intervalMs)) // default: 100 ms, LOW_LATENCY
             .setTxPowerLevel(txPowerLevel)
         // Always legacy: extended advertisements are not reliably delivered to
         // scanner apps across generations (see class KDoc).
         builder.setLegacyMode(true)
         return builder.build()
     }
+
+    /**
+     * Audit cause #8 — advertising duty cycle: move the advertising to a new
+     * controller-side interval (see [AdvertiseScheduler]). The desired
+     * interval is remembered even while no set is active (a set started later
+     * picks it up); with a set running, the parameters are applied live. A
+     * rejected change reverts the field so the engine's next tick retries.
+     */
+    override fun applyAdvertisingIntervalMs(intervalMs: Long) {
+        val clamped = intervalMs.coerceIn(MIN_ADVERTISE_INTERVAL_MS, MAX_ADVERTISE_INTERVAL_MS)
+        if (clamped == currentIntervalMs) return
+        val previous = currentIntervalMs
+        currentIntervalMs = clamped
+        val set = started ?: return // no set yet: applied on next start
+        try {
+            set.setAdvertisingParameters(buildParameters(txPowerLevel, clamped))
+        } catch (error: Exception) {
+            // Same tolerance as txPowerLevel walking: one rejected change must
+            // never break the engine — revert and let the next tick retry.
+            currentIntervalMs = previous
+            Log.w(tag, "advertising interval update failed: ${error.message}")
+        }
+    }
+
+    /** Advertising interval in 0.625 ms units (the platform's unit). */
+    private fun msToIntervalUnits(intervalMs: Long): Int =
+        (intervalMs * 1000 / 625).toInt().coerceAtLeast(1)
 
     /** Stops the advertising set (best effort; safe to call repeatedly). */
     override fun close() {
@@ -311,8 +346,9 @@ class AndroidBleTransport(context: Context) : BleTransport {
     }
 
     private companion object {
-        /** Advertising interval in 0.625 ms units (160 → 100 ms, LOW_LATENCY). */
-        const val ADVERTISE_INTERVAL_0_625_MS = 160
+        /** Duty-cycle bounds (audit cause #8): never faster than LOW_LATENCY. */
+        const val MIN_ADVERTISE_INTERVAL_MS = 100L
+        const val MAX_ADVERTISE_INTERVAL_MS = 2_500L
 
         /** Upper bound for `onAdvertisingSetStarted` (controller hiccup guard). */
         const val SET_START_TIMEOUT_MS = 5_000L

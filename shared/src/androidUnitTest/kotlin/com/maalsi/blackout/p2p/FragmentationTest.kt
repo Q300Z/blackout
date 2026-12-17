@@ -89,4 +89,24 @@ class FragmentationTest {
         assertNull(asm.offer("A", byteArrayOf(0))) // total = 0 invalid
         assertNull(asm.offer("A", byteArrayOf(3, 9))) // seq >= total invalid
     }
+
+    @Test
+    fun staleTrailingChunkDoesNotCorruptNextEnvelope() {
+        val asm = assembler()
+        val dataA = ByteArray(50) { 0x11 }
+        val dataB = ByteArray(50) { 0x22 }
+        val chunksA = Fragmenter.fragment(dataA)
+        val chunksB = Fragmenter.fragment(dataB)
+        assertEquals(chunksA.size, chunksB.size)
+
+        // Trailing last chunk of burst A arrives alone.
+        assertNull(asm.offer("PEER", chunksA.last()))
+
+        // Full burst B of the same chunk count arrives next: must reassemble B cleanly.
+        var result: ByteArray? = null
+        for (c in chunksB) {
+            result = asm.offer("PEER", c)
+        }
+        assertContentEquals(dataB, result)
+    }
 }

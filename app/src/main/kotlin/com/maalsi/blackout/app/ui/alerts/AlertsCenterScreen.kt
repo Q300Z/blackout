@@ -32,8 +32,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +50,8 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
 import com.maalsi.blackout.app.data.AppStores
 import com.maalsi.blackout.app.mesh.MeshIdentity
+import com.maalsi.blackout.app.mesh.MeshService
+import com.maalsi.blackout.app.mesh.MeshUiState
 import com.maalsi.blackout.app.navigation.Routes
 import com.maalsi.blackout.app.theme.BlackoutColors
 import com.maalsi.blackout.app.theme.ScreenBackground
@@ -63,11 +67,12 @@ import com.maalsi.blackout.p2p.AlertTemplates
 @Composable
 fun AlertsCenterScreen(navController: NavHostController) {
     val context = LocalContext.current
+    val alertsVersion by MeshUiState.alertsChanged.collectAsState()
     var history by remember { mutableStateOf<List<AlertHistoryRecord>>(emptyList()) }
     var hopsById by remember { mutableStateOf<Map<Long, Int>>(emptyMap()) }
     var admin by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(alertsVersion) {
         val store = AppStores.alertStore(context)
         history = store.history(limit = 100)
         hopsById = store.inbox(limit = 200).associate { it.alertId to it.hops }
@@ -137,11 +142,25 @@ fun AlertsCenterScreen(navController: NavHostController) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     PhaseLabel("Recent alerts")
-                    Text(
-                        text = "${history.size} updates",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = BlackoutColors.TextDisabled,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (admin && active != null) {
+                            TextButton(onClick = { MeshService.resolveAllAlerts() }) {
+                                Text(
+                                    text = "Clear all",
+                                    color = BlackoutColors.Primary,
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${history.size} updates",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BlackoutColors.TextDisabled,
+                        )
+                    }
                 }
                 if (history.isEmpty()) {
                     MaalsiCard(withBorder = false) {

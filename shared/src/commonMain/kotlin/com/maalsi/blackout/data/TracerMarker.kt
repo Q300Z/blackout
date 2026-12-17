@@ -22,42 +22,61 @@ package com.maalsi.blackout.data
  */
 object TracerMarker {
     const val PREFIX: String = "[LOC]"
+    const val TRACER_PREFIX: String = "[TRC]"
 
     /** v2 marker head — pipe-delimited, explicit version token. */
     private const val V2_HEAD: String = "[LOC]v2|"
+    private const val TRACER_V2_HEAD: String = "[TRC]v2|"
 
     /** One parsed position report; [versioned] false = legacy v1 marker. */
     data class Position(
         val lat: Double,
         val lon: Double,
         val tsEpochSec: Long,
-        /** True for `[LOC]v2|…` markers, false for legacy comma markers. */
+        /** True for `[LOC]v2|…` / `[TRC]v2|…` markers, false for legacy comma markers. */
         val versioned: Boolean,
+        /** True uniquement pour la télémétrie automatique du Tracer (`[TRC]v2|…`). */
+        val isTracer: Boolean = false,
     )
 
     /** Build the v2 marker payload for [lat]/[lon] at [tsEpochSec]. */
     fun build(lat: Double, lon: Double, tsEpochSec: Long): String =
         "$V2_HEAD$lat|$lon|$tsEpochSec"
 
+    /** Construit le marqueur v2 de télémétrie automatique du Tracer. */
+    fun buildTracer(lat: Double, lon: Double, tsEpochSec: Long): String =
+        "$TRACER_V2_HEAD$lat|$lon|$tsEpochSec"
+
+    /** Indique si [text] correspond à un ping de télémétrie Tracer automatique. */
+    fun isTracerTelemetry(text: String?): Boolean = parse(text)?.isTracer == true
+
     /**
-     * Parse a decrypted message text — v2 pipe format or legacy comma format.
+     * Parse a decrypted message text — tracer v2, v2 pipe format or legacy comma format.
      * Returns null when the text is not a valid position report.
      */
     fun parse(text: String?): Position? {
-        if (text == null || !text.startsWith(PREFIX)) return null
+        if (text == null) return null
         if (text.contains('\n') || text.contains('\r')) return null
+        // tracer v2: [TRC]v2|lat|lon|ts
+        if (text.startsWith(TRACER_V2_HEAD)) {
+            val parts = text.removePrefix(TRACER_V2_HEAD).split('|')
+            if (parts.size != 3) return null
+            val pos = coerce(parts[0], parts[1], parts[2]) ?: return null
+            return pos.copy(versioned = true, isTracer = true)
+        }
+        if (!text.startsWith(PREFIX)) return null
         // v2: [LOC]v2|lat|lon|ts
         if (text.startsWith(V2_HEAD)) {
             val parts = text.removePrefix(V2_HEAD).split('|')
             if (parts.size != 3) return null
             val pos = coerce(parts[0], parts[1], parts[2]) ?: return null
-            return pos.copy(versioned = true)
+            return pos.copy(versioned = true, isTracer = false)
         }
         // Legacy v1: [LOC]lat,lon,ts
         val parts = text.removePrefix(PREFIX).split(',')
         if (parts.size != 3) return null
         val pos = coerce(parts[0], parts[1], parts[2]) ?: return null
-        return pos.copy(versioned = false)
+        return pos.copy(versioned = false, isTracer = false)
     }
 
     /** Shared range/format validation for both marker generations. */

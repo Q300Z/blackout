@@ -11,11 +11,23 @@ import kotlinx.coroutines.sync.withLock
  *  2. PRESENCE records (name / role / app version),
  *  3. sender names of received alerts (future extension).
  *
- * Entries expire after [ttlMs] of silence (90 s, reuses MeshUiState.PEER_TTL_MS)
- * and are deduplicated by deviceId. ⚠️ BLE RPAs rotate: the displayed
- * "address" is the deviceId seen at scan time and is NOT stable — the name
- * stays the primary identity (stable node-ID via key fingerprint is a noted
- * extension).
+ * Audit cause #6 — dedup by X25519 fingerprint: BLE RPAs rotate, so the scan
+ * "address" (deviceId) is NOT a stable identity — one device observed under
+ * two RPAs used to produce two entries (duplicate rows in the DHT table,
+ * duplicated DM candidates). Entries are now keyed by the X25519 fingerprint
+ * of the key advertised in PRESENCE whenever it is known (mandatory in v2
+ * signed records, optional in legacy ones), with a secondary deviceId →
+ * fingerprint index:
+ *  - scan-only observations (no key yet) stay keyed by deviceId;
+ *  - when a PRESENCE reveals the fingerprint, the entry is migrated to the
+ *    fingerprint key and every deviceId seen for it maps to that key;
+ *  - a legacy record without x25519Pub keeps the deviceId fallback — it can
+ *    never erase or split a known fingerprint identity.
+ * A device presenting a DIFFERENT X25519 key under a known deviceId is a key
+ * rotation/substitution signal: the newest key wins for that deviceId, the
+ * old entry expires via TTL (TOFU pinning lives app-side in PeerKeyStore).
+ *
+ * Entries expire after [ttlMs] of silence (90 s, reuses MeshUiState.PEER_TTL_MS).
  *
  * Thread-safety: [Mutex] — the scan collector and the envelope handler run on
  * different coroutines.
@@ -25,6 +37,7 @@ class PeerRegistry(
     private val ttlMs: Long = 90_000,
 ) {
     data class Entry(
+        /** Most recently observed deviceId (RPA) — a display hint, not an identity. */
         val deviceId: String,
         val name: String?,
         val role: Int,
@@ -77,20 +90,32 @@ class PeerRegistry(
     }
 
     private val mutex = Mutex()
+
+    /**
+     * Entry store. Key = X25519 fingerprint (8 hex chars) whenever the peer's
+     * key is known, else the deviceId (scan-only / legacy records).
+     */
     private val entries = mutableMapOf<String, Entry>()
+
+    /** Secondary index: every deviceId seen for a peer → its entry key. */
+    private val deviceIdIndex = mutableMapOf<String, String>()
 
     /** Scan feed: refresh liveness/signal; keep any known identity fields. */
     suspend fun touchFromScan(deviceId: String, rssi: Int) {
         mutex.withLock {
             val now = nowMs()
-            val existing = entries[deviceId]
-            entries[deviceId] = if (existing != null) {
-                existing.copy(lastSeenAt = now, rssi = rssi)
+            // A deviceId already mapped to a fingerprint entry updates THAT
+            // entry (RPA rotation of a known peer); otherwise key = deviceId.
+            val key = deviceIdIndex[deviceId] ?: deviceId
+            val existing = entries[key]
+            entries[key] = if (existing != null) {
+                existing.copy(deviceId = deviceId, lastSeenAt = now, rssi = rssi)
             } else {
                 Entry(deviceId, name = null, role = PresenceRecord.ROLE_USER,
                     versionMajor = 0, versionMinor = 0, versionPatch = 0,
                     lastSeenAt = now, rssi = rssi)
             }
+            deviceIdIndex[deviceId] = key
         }
     }
 
@@ -103,14 +128,22 @@ class PeerRegistry(
      *  - verification: a v2 record sets it from [verified]; a legacy record
      *    DOWNGRADES to unverified — a verified peer silently reverting to
      *    unsigned presence is a substitution signal, never trusted silently.
+     *
+     * Audit cause #6: when [record] carries an X25519 key, the entry key is
+     * the fingerprint — an existing legacy entry for the same deviceId is
+     * migrated, and the same key seen under another deviceId merges into the
+     * same entry instead of duplicating it.
      */
     suspend fun applyPresence(deviceId: String, record: PresenceRecord, verified: Boolean = false) {
         mutex.withLock {
             val now = nowMs()
-            val existing = entries[deviceId]
+            val fingerprint = record.x25519Pub?.let { x25519Fingerprint(it) }
+            val key = resolveKeyLocked(deviceId, fingerprint)
             val signed = record.pubKeyEd25519 != null
-            entries[deviceId] = if (existing != null) {
+            val existing = entries[key]
+            entries[key] = if (existing != null) {
                 existing.copy(
+                    deviceId = deviceId,
                     name = record.name,
                     role = record.role,
                     versionMajor = record.versionMajor,
@@ -130,7 +163,43 @@ class PeerRegistry(
                     ed25519Pub = record.pubKeyEd25519,
                     verified = signed && verified)
             }
+            deviceIdIndex[deviceId] = key
         }
+    }
+
+    /**
+     * Audit cause #6 — resolve (and migrate) the entry key for a PRESENCE
+     * seen from [deviceId]. Caller must hold [mutex].
+     *
+     * - no fingerprint (legacy record): keep the deviceId key (or whatever
+     *   the index already maps it to — a known fingerprint is never split);
+     * - fingerprint == mapped key: plain update;
+     * - mapped key is a LEGACY entry: migrate it to the fingerprint key;
+     * - mapped key is another fingerprint: key rotation/substitution — the
+     *   newest key wins for this deviceId (the old entry expires via TTL);
+     * - unmapped deviceId: key by fingerprint (merges when the fingerprint
+     *   was already seen under another deviceId).
+     */
+    private fun resolveKeyLocked(deviceId: String, fingerprint: String?): String {
+        val mapped = deviceIdIndex[deviceId]
+        if (fingerprint == null) return mapped ?: deviceId
+        if (mapped == null || mapped == fingerprint) return fingerprint
+        val mappedEntry = entries[mapped]
+        if (mappedEntry == null || mappedEntry.x25519Pub == null) {
+            // Legacy entry observed under this deviceId → migrate to fingerprint.
+            if (mappedEntry != null && !entries.containsKey(fingerprint)) {
+                entries[fingerprint] = mappedEntry
+            }
+            entries.remove(mapped)
+            // Every deviceId pointing at the old key follows the migration.
+            for (alias in deviceIdIndex.keys.filter { deviceIdIndex[it] == mapped }) {
+                deviceIdIndex[alias] = fingerprint
+            }
+            return fingerprint
+        }
+        // A DIFFERENT fingerprint was pinned for this deviceId (rotation):
+        // the newest key wins, the old entry stays until TTL.
+        return fingerprint
     }
 
     /** Live entries (pruned), most recently seen first. */
@@ -139,18 +208,41 @@ class PeerRegistry(
         return mutex.withLock {
             val iterator = entries.entries.iterator()
             while (iterator.hasNext()) {
-                if (now - iterator.next().value.lastSeenAt > ttlMs) iterator.remove()
+                val expired = iterator.next()
+                if (now - expired.value.lastSeenAt > ttlMs) {
+                    val staleKey = expired.key
+                    iterator.remove()
+                    deviceIdIndex.values.removeAll { it == staleKey }
+                }
             }
             entries.values.sortedByDescending { it.lastSeenAt }
         }
     }
 
-    /** Display name for a deviceId, or null when unknown (caller falls back
-     *  to a truncated deviceId). */
+    /** Display name for a deviceId (via the secondary index), or null when
+     *  unknown (caller falls back to a truncated deviceId). */
     suspend fun nameFor(deviceId: String): String? =
-        mutex.withLock { entries[deviceId]?.name }
+        mutex.withLock { entries[deviceIdIndex[deviceId] ?: deviceId]?.name }
+
+    /** Display name for a peer identified by its X25519 fingerprint (stable
+     *  identity — survives RPA rotation), or null when unknown. */
+    suspend fun nameForFingerprint(fingerprint: String): String? =
+        mutex.withLock { entries[fingerprint]?.name }
 
     suspend fun size(): Int = mutex.withLock { entries.size }
 
-    suspend fun clear() = mutex.withLock { entries.clear() }
+    /** Drop a scan-only entry mapped to [deviceId] (e.g. self-advert loopback). */
+    suspend fun removeScanEntry(deviceId: String) {
+        mutex.withLock {
+            val key = deviceIdIndex.remove(deviceId) ?: return
+            if (entries[key]?.x25519Pub == null) {
+                entries.remove(key)
+            }
+        }
+    }
+
+    suspend fun clear() = mutex.withLock {
+        entries.clear()
+        deviceIdIndex.clear()
+    }
 }

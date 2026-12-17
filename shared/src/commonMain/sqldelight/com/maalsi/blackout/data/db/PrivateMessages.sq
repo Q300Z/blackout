@@ -48,6 +48,12 @@ UPDATE messages
 SET status = :status
 WHERE id = :id;
 
+selectOutByStatusForPeer:
+SELECT id, peerFingerprint, peerName, direction, text, sentAtMs, readAtMs, status
+FROM messages
+WHERE peerFingerprint = :peerFingerprint AND direction = 1 AND status = :status
+ORDER BY sentAtMs ASC, id ASC;
+
 -- Conversation list: latest message per peer (MAX(id) — autoincrement) +
 -- unread badge, most recent conversation first.
 selectConversations:

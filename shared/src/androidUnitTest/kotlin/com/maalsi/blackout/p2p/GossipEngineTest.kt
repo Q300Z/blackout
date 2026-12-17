@@ -43,6 +43,7 @@ class GossipEngineTest {
         issuedAt: Long = nowSec - 10,
         ttlSec: Int = 21_600,
         revision: Int = 0,
+        category: Int = 1,
     ): AlertV2 = AlertCrypto.signV2(
         DemoSigningKeys.MAALSI_DEMO_SEED,
         AlertV2(
@@ -50,7 +51,7 @@ class GossipEngineTest {
             issuedAt = issuedAt,
             ttlSec = ttlSec,
             severity = 2,
-            category = 1,
+            category = category,
             langId = 1,
             textRef = 1,
             revision = revision,
@@ -64,10 +65,11 @@ class GossipEngineTest {
         hops: Int,
         alertId: Long = 42,
         revision: Int = 0,
+        category: Int = 1,
     ): ByteArray = EnvelopeV2.wrap(
         EnvelopeV2.TYPE_ALERT,
         hops,
-        AlertV2Codec.encode(signedPayload(alertId = alertId, revision = revision)),
+        AlertV2Codec.encode(signedPayload(alertId = alertId, revision = revision, category = category)),
     )
 
     /**
@@ -369,5 +371,161 @@ class GossipEngineTest {
         val record = PresenceRecord.decode(parsed.body)
         assertEquals("TEST-SELF", record.name)
         assertEquals(PresenceRecord.ROLE_USER, record.role)
+    }
+
+    @Test
+    fun advertisingDutyCycleBacksOffWhenIdleAndSnapsBackOnTraffic() = runTest {
+        val engine = engine()
+        engine.start(backgroundScope) // engine clock starts at 0
+
+        // Simulate 100 s of silence on the injected wall clock, then let the
+        // purge ticks run: the ladder has walked down to the idle interval.
+        nowMillis = 100_000
+        advanceTimeBy(10_000)
+        assertTrue(transport.appliedIntervals.isNotEmpty())
+        assertEquals(AdvertiseScheduler.IDLE_INTERVAL_MS, transport.appliedIntervals.last())
+
+        // Inbound traffic snaps the advertising back to the fast interval.
+        // No purge tick fires in this 50 ms window (ticks every 5 s), so the
+        // fast interval can only come from the inbound collector's snap-back.
+        transport.emitEnvelope(signedEnvelope(hops = 0), "PEER-A")
+        advanceTimeBy(50)
+        assertEquals(AdvertiseScheduler.FAST_INTERVAL_MS, transport.appliedIntervals.last())
+    }
+
+    @Test
+    fun broadcastSnapsAdvertisingBackToFastBeforeChunks() = runTest {
+        val engine = engine()
+        engine.start(backgroundScope)
+
+        // Reach the idle interval: clock jump + one purge-tick window.
+        nowMillis = 100_000
+        advanceTimeBy(10_000)
+        assertEquals(AdvertiseScheduler.IDLE_INTERVAL_MS, transport.appliedIntervals.last())
+
+        // Broadcast: the interval must be restored BEFORE the first chunk —
+        // at the idle interval the controller would collapse consecutive
+        // chunks and break the receiver's fragment assembly. No purge tick
+        // fires within this 1 s window (next multiple of 5 s), so the fast
+        // interval in the log can only come from broadcastEnvelope itself.
+        engine.publishSignedAlert(
+            AlertV2Codec.encode(signedPayload()),
+            label = "duty",
+            durationMs = 7_920,
+        )
+        advanceTimeBy(1_000)
+        assertEquals(AdvertiseScheduler.FAST_INTERVAL_MS, transport.appliedIntervals.last())
+    }
+
+    @Test
+    fun signedPresenceBroadcastsAtLeastTwoRounds() = runTest {
+        val signedEngine = GossipEngine(
+            transport = transport,
+            store = store,
+            verifier = DemoSigningKeys.PINNED_V2_VERIFIER,
+            nowSeconds = { nowSec },
+            nowMs = { nowMillis },
+            onAlert = { received += it },
+            localDevice = {
+                LocalDevice(
+                    name = "TEST-SELF",
+                    x25519Pub = ByteArray(32) { 1 },
+                    pubKeyEd25519 = ByteArray(32) { 2 },
+                    ed25519Priv = ByteArray(32) { 3 },
+                )
+            },
+            config = GossipConfig(),
+            ed25519Sign = { _, _ -> ByteArray(PresenceRecord.SIGNATURE_SIZE) { 4 } },
+        )
+        signedEngine.start(backgroundScope)
+        // One PRESENCE beat at 15 s + enough time for ≥ 2 rounds of ~8 chunks (2 * 8 * 180 ms = 2.88 s).
+        advanceTimeBy(20_000)
+
+        assertTrue(transport.sentChunks.isNotEmpty())
+        val totalChunks = transport.sentChunks[0][0].toInt() and 0xFF
+        assertTrue(totalChunks > 1, "signed PRESENCE must span multiple chunks, got $totalChunks")
+        assertTrue(
+            transport.sentChunks.size >= totalChunks * 2,
+            "expected at least 2 full rounds (${totalChunks * 2} chunks), got ${transport.sentChunks.size}",
+        )
+        // Verify two complete sequential passes (0..total-1, 0..total-1).
+        for (i in 0 until totalChunks * 2) {
+            assertEquals(totalChunks, transport.sentChunks[i][0].toInt() and 0xFF)
+            assertEquals(i % totalChunks, transport.sentChunks[i][1].toInt() and 0xFF)
+        }
+    }
+
+    @Test
+    fun selfPresenceIsIgnoredAndRemovedFromRegistry() = runTest {
+        val myPub = ByteArray(32) { 7 }
+        val selfEngine = GossipEngine(
+            transport = transport,
+            store = store,
+            verifier = DemoSigningKeys.PINNED_V2_VERIFIER,
+            nowSeconds = { nowSec },
+            nowMs = { nowMillis },
+            onAlert = { received += it },
+            localDevice = { LocalDevice(name = "SELF", x25519Pub = myPub) },
+            config = GossipConfig(presenceIntervalMs = 3_600_000),
+        )
+        selfEngine.start(backgroundScope)
+
+        val selfPresence = PresenceRecord(
+            name = "SELF",
+            role = PresenceRecord.ROLE_USER,
+            versionMajor = 0,
+            versionMinor = 5,
+            versionPatch = 0,
+            x25519Pub = myPub,
+        )
+        transport.emitEnvelope(
+            EnvelopeV2.wrap(EnvelopeV2.TYPE_PRESENCE, 0, PresenceRecord.encode(selfPresence)),
+            "SELF-RPA",
+        )
+        advanceTimeBy(500)
+
+        assertTrue(selfEngine.registry.peers().isEmpty(), "self device must not remain in registry")
+    }
+
+    @Test
+    fun normalizationBroadcastResolvesAllActiveAlerts() = runTest {
+        val engine = engine()
+        engine.start(backgroundScope)
+
+        engine.publishSignedAlert(AlertV2Codec.encode(signedPayload(alertId = 10, category = 1)), "outage")
+        assertEquals(1, store.history().count { it.status == AlertHistoryRecord.STATUS_ACTIVE })
+
+        engine.publishSignedAlert(
+            AlertV2Codec.encode(signedPayload(alertId = 11, category = AlertV2.CATEGORY_NORMALIZATION)),
+            "normalization",
+        )
+        val history = store.history()
+        assertEquals(2, history.size)
+        assertTrue(
+            history.all { it.status == AlertHistoryRecord.STATUS_RESOLVED },
+            "all alerts must be resolved after Normalization, got: ${history.map { it.status }}",
+        )
+    }
+
+    @Test
+    fun receivedNormalizationResolvesAllActiveAlertsAndStillRelays() = runTest {
+        val engine = engine()
+        engine.start(backgroundScope)
+
+        transport.emitEnvelope(signedEnvelope(hops = 0, alertId = 20, category = 1), "PEER-A")
+        settle()
+        assertEquals(1, store.history().count { it.status == AlertHistoryRecord.STATUS_ACTIVE })
+
+        transport.emitEnvelope(
+            signedEnvelope(hops = 0, alertId = 21, category = AlertV2.CATEGORY_NORMALIZATION),
+            "PEER-A",
+        )
+        settle()
+
+        val history = store.history()
+        assertEquals(2, history.size)
+        assertTrue(history.all { it.status == AlertHistoryRecord.STATUS_RESOLVED })
+        assertEquals(2, received.size, "onAlert must still fire for Normalization")
+        assertEquals(2, engine.relayCount, "Normalization must still be relayed to peers")
     }
 }

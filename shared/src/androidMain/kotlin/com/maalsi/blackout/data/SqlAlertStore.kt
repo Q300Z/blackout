@@ -111,6 +111,15 @@ class SqlAlertStore(
             )
         }
 
+    override suspend fun resolveAllActive(updatedAt: Long): Unit =
+        withContext(dispatcher) {
+            queries.resolveAllActiveHistory(
+                resolvedStatus = AlertHistoryRecord.STATUS_RESOLVED,
+                activeStatus = AlertHistoryRecord.STATUS_ACTIVE,
+                updatedAt = updatedAt,
+            )
+        }
+
     private fun com.maalsi.blackout.data.db.Alert_history.toRecord() = AlertHistoryRecord(
         alertId = alertId,
         issuedAt = issuedAt,

@@ -43,6 +43,7 @@ import com.maalsi.blackout.p2p.AlertV2
 import com.maalsi.blackout.p2p.AlertV2Codec
 import com.maalsi.blackout.p2p.AndroidBleTransport
 import com.maalsi.blackout.p2p.DemoSigningKeys
+import com.maalsi.blackout.p2p.GossipConfig
 import com.maalsi.blackout.p2p.GossipEngine
 import com.maalsi.blackout.p2p.LocalDevice
 import com.maalsi.blackout.p2p.MessageCrypto
@@ -59,12 +60,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.random.Random
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Settings persistence for the mesh radio toggle (kept separate from
@@ -145,6 +151,10 @@ class MeshService : Service() {
     /** Tracer loop job (location → admin peers every 5 min), null when off. */
     private var tracerJob: Job? = null
 
+    /** Serializes [bootIfPossible] so concurrent triggers never start two engines. */
+    private val bootMutex = Mutex()
+    private val bootGeneration = AtomicLong(0L)
+
     /**
      * Audit fix 2 — Bluetooth state supervision (registered in
      * [onStartCommand], unregistered in [onDestroy]): BT ON reboots the
@@ -186,6 +196,11 @@ class MeshService : Service() {
     // Security fix #1: Ed25519 signing identity (v2 signed PRESENCE records).
     @Volatile private var myEd25519Priv: ByteArray? = null
     @Volatile private var myEd25519Pub: ByteArray? = null
+
+    /** Store-and-forward + ACK tracking for outbound private messages. */
+    private val pendingAckByMsgId = ConcurrentHashMap<Long, Long>()
+    private val deliveredRowIds = ConcurrentHashMap.newKeySet<Long>()
+    private val flushingRowIds = ConcurrentHashMap.newKeySet<Long>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -268,35 +283,43 @@ class MeshService : Service() {
     }
 
     private suspend fun bootIfPossible() {
-        // Settings "Mesh radio" toggle: when off, the service stays up
-        // (foreground notification) but the engine never starts.
-        if (!meshEnabledPref()) {
-            Log.w(TAG, "mesh not started: radio turned off in Settings")
-            updateMeshNotification("Mesh inactive", "Mesh radio is turned off")
-            MeshUiState.publishMeshRunning(false)
-            MeshUiState.publishStatus(
-                MeshUiState.Status(active = false, detail = "Mesh radio is turned off"),
-            )
-            return
+        bootMutex.withLock {
+            if (engine != null) return
+            val gen = bootGeneration.get()
+            // Settings "Mesh radio" toggle: when off, the service stays up
+            // (foreground notification) but the engine never starts.
+            if (!meshEnabledPref()) {
+                Log.w(TAG, "mesh not started: radio turned off in Settings")
+                updateMeshNotification("Mesh inactive", "Mesh radio is turned off")
+                MeshUiState.publishMeshRunning(false)
+                MeshUiState.publishStatus(
+                    MeshUiState.Status(active = false, detail = "Mesh radio is turned off"),
+                )
+                return
+            }
+            val problem = meshProblem()
+            if (problem != null) {
+                Log.w(TAG, "mesh not started: $problem")
+                updateMeshNotification("Mesh inactive", problem)
+                MeshUiState.publishMeshRunning(false)
+                MeshUiState.publishStatus(MeshUiState.Status(active = false, detail = problem))
+                return
+            }
+            ensureEngineScope()
+            bootstrapIdentity()
+            if (bootGeneration.get() != gen) {
+                Log.i(TAG, "mesh boot aborted: stopped while initializing")
+                return
+            }
+            startEngine()
+            val detail = "Listening for signed alerts + encrypted messages over Bluetooth"
+            updateMeshNotification("Mesh active", detail)
+            MeshUiState.publishMeshRunning(true)
+            MeshUiState.publishStatus(MeshUiState.Status(active = true, detail = detail))
+            // Tracer mode survives process restarts: if its toggle is on, resume
+            // the sharing loop alongside the engine.
+            if (tracerEnabledPref()) startTracer()
         }
-        val problem = meshProblem()
-        if (problem != null) {
-            Log.w(TAG, "mesh not started: $problem")
-            updateMeshNotification("Mesh inactive", problem)
-            MeshUiState.publishMeshRunning(false)
-            MeshUiState.publishStatus(MeshUiState.Status(active = false, detail = problem))
-            return
-        }
-        ensureEngineScope()
-        bootstrapIdentity()
-        startEngine()
-        val detail = "Listening for signed alerts + encrypted messages over Bluetooth"
-        updateMeshNotification("Mesh active", detail)
-        MeshUiState.publishMeshRunning(true)
-        MeshUiState.publishStatus(MeshUiState.Status(active = true, detail = detail))
-        // Tracer mode survives process restarts: if its toggle is on, resume
-        // the sharing loop alongside the engine.
-        if (tracerEnabledPref()) startTracer()
     }
 
     /**
@@ -311,6 +334,7 @@ class MeshService : Service() {
      *   is off" instead of the default toggle wording).
      */
     private fun stopMesh(reason: String = "Mesh radio is turned off") {
+        bootGeneration.incrementAndGet()
         stopTracer()
         engineScope?.cancel()
         engineScope = null
@@ -358,6 +382,7 @@ class MeshService : Service() {
         tracerEnabledFlow(this).first()
 
     override fun onDestroy() {
+        bootGeneration.incrementAndGet()
         unregisterBluetoothReceiver()
         scope.cancel()
         engineScope?.cancel()
@@ -416,6 +441,12 @@ class MeshService : Service() {
             nowSeconds = { System.currentTimeMillis() / 1_000L },
             nowMs = { System.currentTimeMillis() },
             onAlert = { alert -> notifyAlert(alert) },
+            config = GossipConfig(
+                presenceIntervalMs = 10_000L,
+                initialPresenceDelayMs = 1_500L,
+                replyToUnknownSource = true,
+            ),
+            onMessageAck = { msgId -> handleMessageAck(msgId) },
             localDevice = {
                 LocalDevice(
                     name = deviceName,
@@ -452,8 +483,10 @@ class MeshService : Service() {
                 // keeps the normal message path.
                 val loc = TracerMarker.parse(text)
                 if (loc != null) {
-                    val name = engine?.registry?.peers()
-                        ?.firstOrNull { it.deviceId == fingerprint }?.name
+                    // Audit cause #6: resolve the sender by its stable X25519
+                    // fingerprint (the registry is fingerprint-keyed; a scan
+                    // deviceId would never match the fingerprint).
+                    val name = engine?.registry?.nameForFingerprint(fingerprint)
                     scope.launch {
                         TracerStore.upsert(
                             this@MeshService,
@@ -468,6 +501,9 @@ class MeshService : Service() {
                                 typed = !loc.versioned,
                             ),
                         )
+                    }
+                    if (!loc.isTracer) {
+                        notifyMessage(fingerprint, text)
                     }
                 } else {
                     notifyMessage(fingerprint, text)
@@ -507,7 +543,10 @@ class MeshService : Service() {
         val loggedSubstitutions = mutableSetOf<String>()
         engineScope.launch {
             while (isActive) {
-                val peers = gossipEngine.registry.peers()
+                val myFp = myPublicKey?.let { x25519Fingerprint(it) }
+                val peers = gossipEngine.registry.peers().filterNot { peer ->
+                    myFp != null && peer.x25519Pub?.let { x25519Fingerprint(it) } == myFp
+                }
                 for (peer in peers) {
                     val alert = PeerKeyStore.checkPeer(
                         this@MeshService,
@@ -525,8 +564,76 @@ class MeshService : Service() {
                     }
                 }
                 MeshUiState.publishRegistry(peers, System.currentTimeMillis())
+                flushOutboxForOnlinePeers(peers)
                 delay(2_000)
             }
+        }
+    }
+
+    private suspend fun handleMessageAck(msgId: Long) {
+        val rowId = pendingAckByMsgId.remove(msgId) ?: return
+        deliveredRowIds.add(rowId)
+        AppStores.messageStore(this).setStatus(rowId, MessageRecord.STATUS_DELIVERED)
+        MeshUiState.bumpMessages()
+    }
+
+    private suspend fun flushOutboxForOnlinePeers(peers: List<com.maalsi.blackout.p2p.PeerRegistry.Entry>) {
+        val eng = engine ?: return
+        val priv = myPrivateKey ?: return
+        val msgStore = AppStores.messageStore(this)
+        for (peer in peers) {
+            val pub = peer.x25519Pub ?: continue
+            val fp = x25519Fingerprint(pub)
+            val waiting = msgStore.outboxForPeer(fp, MessageRecord.STATUS_WAITING_PEER)
+            for (row in waiting) {
+                if (!flushingRowIds.add(row.id)) continue
+                msgStore.setStatus(row.id, MessageRecord.STATUS_PENDING)
+                MeshUiState.bumpMessages()
+                dispatchOutboundMessage(
+                    engine = eng,
+                    priv = priv,
+                    peerPub = pub,
+                    messageId = row.id,
+                    peerName = peer.name ?: row.peerName,
+                    text = row.text,
+                )
+            }
+        }
+    }
+
+    private suspend fun dispatchOutboundMessage(
+        engine: GossipEngine,
+        priv: ByteArray,
+        peerPub: ByteArray,
+        messageId: Long,
+        peerName: String,
+        text: String,
+    ) {
+        val msgId = Random.nextLong(1, Long.MAX_VALUE)
+        pendingAckByMsgId[msgId] = messageId
+        val body = MessageCrypto.encrypt(priv, peerPub, msgId, text)
+        val transmissionId = engine.sendMessage(body, "→ $peerName")
+        scope.launch {
+            val queue = this@MeshService.engine?.queue
+            if (queue == null) {
+                flushingRowIds.remove(messageId)
+                return@launch
+            }
+            val finalStatus = queue.items
+                .mapNotNull { items ->
+                    when (items.firstOrNull { it.id == transmissionId }?.state) {
+                        TransmissionState.DONE -> MessageRecord.STATUS_SENT
+                        TransmissionState.FAILED -> MessageRecord.STATUS_FAILED
+                        else -> null
+                    }
+                }
+                .first()
+            flushingRowIds.remove(messageId)
+            if (finalStatus == MessageRecord.STATUS_SENT && deliveredRowIds.contains(messageId)) {
+                return@launch
+            }
+            AppStores.messageStore(this@MeshService).setStatus(messageId, finalStatus)
+            MeshUiState.bumpMessages()
         }
     }
 
@@ -570,7 +677,7 @@ class MeshService : Service() {
     private suspend fun broadcastLocation(lat: Double, lon: Double) {
         val eng = engine ?: return
         val priv = myPrivateKey ?: return
-        val text = TracerMarker.build(lat, lon, System.currentTimeMillis() / 1_000L)
+        val text = TracerMarker.buildTracer(lat, lon, System.currentTimeMillis() / 1_000L)
         val mine = myPublicKey?.let { x25519Fingerprint(it) }
         for (peer in eng.registry.peers()) {
             if (!peer.isAdmin) continue
@@ -584,7 +691,7 @@ class MeshService : Service() {
                     Random.nextLong(1, Long.MAX_VALUE),
                     text,
                 )
-                eng.sendMessage(body, "→ loc ${peer.name ?: fp.take(8)}")
+                eng.sendMessage(body, "→ tracer ${peer.name ?: fp.take(8)}")
             }
         }
     }
@@ -701,12 +808,13 @@ class MeshService : Service() {
         val title = v2?.text?.lineSequence()?.first()?.take(64)
             ?: AlertTemplates.titleFor(alert.textRef)
         val body = v2?.text ?: AlertTemplates.textFor(alert.textRef)
+        val isNormalization = alert.category == AlertV2.CATEGORY_NORMALIZATION
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_mesh_notify)
             .setContentTitle(title)
             .setContentText(body)
-            .setOngoing(true)
-            .setAutoCancel(false)
+            .setOngoing(!isNormalization)
+            .setAutoCancel(isNormalization)
             .setContentIntent(mainActivityIntent())
             .build()
         getSystemService(NotificationManager::class.java).notify(ALERT_NOTIFICATION_ID, notification)
@@ -852,19 +960,25 @@ class MeshService : Service() {
          * which honours the flag).
          */
         fun setMeshEnabled(context: Context, enabled: Boolean) {
+            // Demo-critical fix: persist FIRST, then act on the result. The
+            // previous version launched the DataStore write and the engine
+            // restart concurrently — bootIfPossible() could read the stale
+            // pref and abort with "Mesh radio is turned off" even though the
+            // user had just switched it ON (observed on hardware: the toggle
+            // needed two taps). Chaining inside the same coroutine removes
+            // the race; the write is a fast disk op, the delay is invisible.
             meshToggleScope.launch {
                 context.meshSettingsStore.edit { it[KEY_MESH_ENABLED] = enabled }
-            }
-            val service = instance
-            if (service == null) {
-                if (enabled) ensureRunning(context)
-                return
-            }
-            if (enabled) {
-                service.ensureEngineScope()
-                service.scope.launch { service.bootIfPossible() }
-            } else {
-                service.stopMesh()
+                val service = instance
+                if (service == null) {
+                    if (enabled) ensureRunning(context)
+                    return@launch
+                }
+                if (enabled) {
+                    service.scope.launch { service.bootIfPossible() }
+                } else {
+                    service.stopMesh()
+                }
             }
         }
 
@@ -925,6 +1039,11 @@ class MeshService : Service() {
                 val body = AlertV2Codec.encode(signed)
                 val label = payload.text?.take(40) ?: "template ${payload.textRef}"
                 engine.publishSignedAlert(body, label)
+                if (category == AlertV2.CATEGORY_NORMALIZATION) {
+                    service.getSystemService(NotificationManager::class.java)
+                        .cancel(ALERT_NOTIFICATION_ID)
+                }
+                MeshUiState.bumpAlerts()
             }
         }
 
@@ -946,54 +1065,52 @@ class MeshService : Service() {
             service.scope.launch {
                 val engine = service.engine
                 val priv = service.myPrivateKey
+                if (priv == null) {
+                    MeshUiState.publishMessageError("Mesh identity not ready yet — retry in a moment")
+                    return@launch
+                }
                 val peer = engine?.registry?.peers()?.firstOrNull { entry ->
                     val pub = entry.x25519Pub
                     pub != null && x25519Fingerprint(pub) == peerFingerprint
                 }
-                if (engine == null || priv == null || peer == null || peer.x25519Pub == null) {
-                    MeshUiState.publishMessageError(
-                        "Peer key unknown — wait for their PRESENCE handshake, then retry",
+                val msgStore = AppStores.messageStore(service)
+                val peerPub = peer?.x25519Pub
+                if (engine != null && peerPub != null) {
+                    val peerName = peer.name ?: peerFingerprint
+                    val messageId = msgStore.insertMessage(
+                        MessageRecord(
+                            id = 0,
+                            peerFingerprint = peerFingerprint,
+                            peerName = peerName,
+                            direction = MessageRecord.DIR_OUT,
+                            text = text,
+                            sentAtMs = System.currentTimeMillis(),
+                            readAtMs = null,
+                            status = MessageRecord.STATUS_PENDING,
+                        ),
                     )
-                    return@launch
-                }
-                val msgId = Random.nextLong(1, Long.MAX_VALUE)
-                val body = MessageCrypto.encrypt(priv, peer.x25519Pub!!, msgId, text)
-                val peerName = peer.name ?: peerFingerprint
-                val transmissionId = engine.sendMessage(body, "→ $peerName")
-                // F6: insert OUT as PENDING — the double-check only appears
-                // once the queue actually broadcasts the envelope (SENT) or
-                // gives up (FAILED). No wire ACK exists in the protocol, so
-                // SENT honestly means "handed to the mesh", not "received".
-                val messageId = AppStores.messageStore(service).insertMessage(
-                    MessageRecord(
-                        id = 0, // SQL assigns; ignored by the in-memory store too
-                        peerFingerprint = peerFingerprint,
+                    service.dispatchOutboundMessage(
+                        engine = engine,
+                        priv = priv,
+                        peerPub = peerPub,
+                        messageId = messageId,
                         peerName = peerName,
-                        direction = MessageRecord.DIR_OUT,
                         text = text,
-                        sentAtMs = System.currentTimeMillis(),
-                        readAtMs = null,
-                        status = MessageRecord.STATUS_PENDING,
-                    ),
-                )
-                // Follow the transmission until it settles (DONE/FAILED),
-                // including retries the user may trigger from the
-                // Transmissions screen.
-                service.scope.launch {
-                    val queue = service.engine?.queue ?: return@launch
-                    var settled = false
-                    queue.items.collect { items ->
-                        if (settled) return@collect
-                        val state = items.firstOrNull { it.id == transmissionId }?.state
-                        val status = when (state) {
-                            TransmissionState.DONE -> MessageRecord.STATUS_SENT
-                            TransmissionState.FAILED -> MessageRecord.STATUS_FAILED
-                            else -> return@collect // still QUEUED/BROADCASTING/RELAYING
-                        }
-                        settled = true
-                        AppStores.messageStore(service).setStatus(messageId, status)
-                        MeshUiState.bumpMessages()
-                    }
+                    )
+                } else {
+                    val peerName = msgStore.thread(peerFingerprint).lastOrNull()?.peerName ?: peerFingerprint
+                    msgStore.insertMessage(
+                        MessageRecord(
+                            id = 0,
+                            peerFingerprint = peerFingerprint,
+                            peerName = peerName,
+                            direction = MessageRecord.DIR_OUT,
+                            text = text,
+                            sentAtMs = System.currentTimeMillis(),
+                            readAtMs = null,
+                            status = MessageRecord.STATUS_WAITING_PEER,
+                        ),
+                    )
                 }
                 MeshUiState.bumpMessages()
             }
@@ -1019,6 +1136,18 @@ class MeshService : Service() {
                 )
                 service.getSystemService(NotificationManager::class.java)
                     .cancel(ALERT_NOTIFICATION_ID)
+                MeshUiState.bumpAlerts()
+            }
+        }
+
+        /** Admin "Clear all": mark every active alert resolved locally + drop the persistent notification. */
+        fun resolveAllAlerts() {
+            val service = instance ?: return
+            service.scope.launch {
+                service.storeRef?.resolveAllActive(System.currentTimeMillis() / 1_000L)
+                service.getSystemService(NotificationManager::class.java)
+                    .cancel(ALERT_NOTIFICATION_ID)
+                MeshUiState.bumpAlerts()
             }
         }
     }

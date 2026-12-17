@@ -76,6 +76,22 @@ class SqlMessageStore(
         queries.setStatusById(status = status.toLong(), id = id)
     }
 
+    override suspend fun outboxForPeer(peerFingerprint: String, status: Int): List<MessageRecord> =
+        withContext(dispatcher) {
+            queries.selectOutByStatusForPeer(peerFingerprint, status.toLong()).executeAsList().map { row ->
+                MessageRecord(
+                    id = row.id,
+                    peerFingerprint = row.peerFingerprint,
+                    peerName = row.peerName,
+                    direction = row.direction.toInt(),
+                    text = row.text,
+                    sentAtMs = row.sentAtMs,
+                    readAtMs = row.readAtMs,
+                    status = row.status.toInt(),
+                )
+            }
+        }
+
     override suspend fun clear(): Unit = withContext(dispatcher) {
         queries.clearMessages()
     }

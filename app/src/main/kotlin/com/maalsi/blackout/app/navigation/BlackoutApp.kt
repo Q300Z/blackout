@@ -42,6 +42,7 @@ import com.maalsi.blackout.app.ui.kit.KitScreen
 import com.maalsi.blackout.app.ui.mesh.AlertHistoryScreen
 import com.maalsi.blackout.app.ui.mesh.ComposeAlertScreen
 import com.maalsi.blackout.app.ui.mesh.DeviceIdentityScreen
+import com.maalsi.blackout.app.ui.mesh.LocationMapScreen
 import com.maalsi.blackout.app.ui.mesh.MeshDiagnosticsScreen
 import com.maalsi.blackout.app.ui.mesh.MeshScreen
 import com.maalsi.blackout.app.ui.mesh.MessagesScreen
@@ -75,6 +76,7 @@ object Routes {
     const val MESH_MESSAGES = "mesh/messages"
     const val MESH_THREAD = "mesh/thread/{fingerprint}"
     const val MESH_NEW_CONVERSATION = "mesh/new-conversation"
+    const val MESH_LOCATION_MAP = "mesh/location?lat={lat}&lon={lon}&label={label}&ts={ts}"
 
     // P4b tracer: admin-only map of the positions shared by peers.
     const val MESH_POSITIONS = "mesh/positions"
@@ -91,6 +93,9 @@ object Routes {
     fun section(id: Int) = "section/$id"
 
     fun thread(peerFingerprint: String) = "mesh/thread/$peerFingerprint"
+
+    fun locationMap(lat: Double, lon: Double, label: String, sentAtMs: Long): String =
+        "mesh/location?lat=$lat&lon=$lon&label=${android.net.Uri.encode(label)}&ts=$sentAtMs"
 }
 
 private data class BottomItem(val route: String, val label: String, val icon: ImageVector)
@@ -225,6 +230,27 @@ fun BlackoutApp(navController: NavHostController = rememberNavController()) {
                 arguments = listOf(navArgument("fingerprint") { type = NavType.StringType }),
             ) { entry ->
                 ThreadScreen(navController, entry.arguments?.getString("fingerprint").orEmpty())
+            }
+            composable(
+                route = Routes.MESH_LOCATION_MAP,
+                arguments = listOf(
+                    navArgument("lat") { type = NavType.StringType },
+                    navArgument("lon") { type = NavType.StringType },
+                    navArgument("label") {
+                        type = NavType.StringType
+                        defaultValue = "Shared location"
+                    },
+                    navArgument("ts") {
+                        type = NavType.LongType
+                        defaultValue = 0L
+                    },
+                ),
+            ) { entry ->
+                val lat = entry.arguments?.getString("lat")?.toDoubleOrNull() ?: 0.0
+                val lon = entry.arguments?.getString("lon")?.toDoubleOrNull() ?: 0.0
+                val label = entry.arguments?.getString("label") ?: "Shared location"
+                val ts = entry.arguments?.getLong("ts") ?: 0L
+                LocationMapScreen(navController, lat, lon, label, ts)
             }
         }
     }

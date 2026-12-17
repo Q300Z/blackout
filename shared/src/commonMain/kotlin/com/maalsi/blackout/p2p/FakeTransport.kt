@@ -27,6 +27,16 @@ class FakeTransport : BleTransport {
         private set
 
     /**
+     * Test hook (audit cause #8): every advertising interval the engine asked
+     * the transport to apply, in order (empty when the duty cycle never ran).
+     */
+    val appliedIntervals: MutableList<Long> = mutableListOf()
+
+    override fun applyAdvertisingIntervalMs(intervalMs: Long) {
+        appliedIntervals += intervalMs
+    }
+
+    /**
      * Test hook: when set, every [inbound] call throws it (simulates a scan
      * failure — e.g. a [ScanUnavailableException] from the platform).
      */
