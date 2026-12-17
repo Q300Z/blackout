@@ -87,4 +87,93 @@ class TransmissionQueueTest {
         assertEquals(TransmissionState.QUEUED, job.state)
         assertEquals(1, job.attempts)
     }
+
+    // ---- P4d — WAITING (parked) state & automatic retry ----
+
+    @Test
+    fun scheduleRetryParksJobAsNonTerminalWaiting() = runTest {
+        val queue = queue()
+        val id = queue.enqueue(TransmissionKind.MESSAGE, "x", ByteArray(4), 1_000)
+        assertTrue(queue.scheduleRetry(id, retryAtMs = 10_000))
+
+        val item = queue.items.value.first { it.id == id }
+        assertEquals(TransmissionState.WAITING, item.state)
+        assertEquals(10_000L, item.retryAtMs)
+        // attempts counts ACTUAL send attempts — parking must not bump it
+        // (the engine asks for delay(attempts + 1) = next attempt's delay).
+        assertEquals(0, item.attempts)
+        assertFalse(item.isFinished)
+    }
+
+    @Test
+    fun scheduleRetryRejectsTerminalJobs() = runTest {
+        val queue = queue()
+        val id = queue.enqueue(TransmissionKind.ALERT, "x", ByteArray(4), 1_000)
+        queue.fail(id)
+        assertFalse(queue.scheduleRetry(id, retryAtMs = 10_000))
+    }
+
+    @Test
+    fun waitingJobsAreRetriedOnlyWhenBackoffElapses() = runTest {
+        val queue = queue()
+        val id = queue.enqueue(TransmissionKind.MESSAGE, "x", ByteArray(4), 1_000)
+        queue.scheduleRetry(id, retryAtMs = 10_000)
+
+        // Too early: nothing re-enqueued.
+        now = 9_999
+        assertEquals(0, queue.retryDueWaiting(force = false))
+
+        // Due: re-enqueued as QUEUED with attempts bumped (one send made).
+        now = 10_000
+        assertEquals(1, queue.retryDueWaiting(force = false))
+        val job = queue.take()
+        assertEquals(TransmissionState.QUEUED, job.state)
+        assertEquals(1, job.attempts)
+    }
+
+    @Test
+    fun forcedRetryIgnoresBackoffWhenTheLinkComesBack() = runTest {
+        val queue = queue()
+        val id = queue.enqueue(TransmissionKind.MESSAGE, "x", ByteArray(4), 1_000)
+        queue.scheduleRetry(id, retryAtMs = 10_000)
+
+        // Wi-Fi Direct link is back before the backoff elapsed → retry now.
+        now = 0
+        assertEquals(1, queue.retryDueWaiting(force = true))
+        assertEquals(TransmissionState.QUEUED, queue.take().state)
+    }
+
+    @Test
+    fun manualRetryWorksFromWaitingState() = runTest {
+        val queue = queue()
+        val id = queue.enqueue(TransmissionKind.ALERT, "x", ByteArray(4), 1_000)
+        queue.scheduleRetry(id, retryAtMs = 10_000)
+
+        assertTrue(queue.retry(id))
+        assertEquals(1, queue.take().attempts)
+    }
+
+    @Test
+    fun waitingJobsSurviveProcessDeathViaPersistence() = runTest {
+        var saved: List<PersistedTransmission> = emptyList()
+        val persistence = object : QueuePersistence {
+            override suspend fun load(): List<PersistedTransmission> = saved
+            override suspend fun save(jobs: List<PersistedTransmission>) {
+                saved = jobs
+            }
+        }
+        val queue = TransmissionQueue(nowMs = { now }, persistence = persistence)
+        val id = queue.enqueue(TransmissionKind.MESSAGE, "x", ByteArray(4), 1_000)
+        queue.scheduleRetry(id, retryAtMs = 10_000)
+
+        // WAITING is non-terminal → it is in the persisted snapshot.
+        assertEquals(1, saved.size)
+        assertEquals(TransmissionKind.MESSAGE, saved[0].kind)
+
+        // A fresh process restores it and re-enters the channel as QUEUED
+        // (immediate retry at startup; retryAtMs is re-derived from there).
+        val restarted = TransmissionQueue(nowMs = { now }, persistence = persistence)
+        restarted.restore()
+        assertEquals(TransmissionState.QUEUED, restarted.take().state)
+    }
 }

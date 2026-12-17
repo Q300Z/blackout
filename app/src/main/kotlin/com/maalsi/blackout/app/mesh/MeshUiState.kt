@@ -80,6 +80,18 @@ object MeshUiState {
     private val _tracerRunning = MutableStateFlow(false)
     val tracerRunning: StateFlow<Boolean> = _tracerRunning.asStateFlow()
 
+    /** État de santé observable du transport Wi-Fi Direct hybride. */
+    data class SmallWifiHealth(
+        val enabled: Boolean = false,
+        val available: Boolean = false,
+        val role: String = "Idle",
+        val state: String = "Inactive",
+        val connectedPeers: Int = 0,
+        val envelopesReceived: Long = 0L,
+        val envelopesSent: Long = 0L,
+        val lastError: String? = null,
+    )
+
     /**
      * Audit fix 1/4 — live radio health snapshot, mirrored from the engine's
      * `EngineHealth` by [MeshService] (single collector per engine session).
@@ -94,6 +106,7 @@ object MeshUiState {
         val chunksReceived: Long = 0,
         val relayCount: Int = 0,
         val lastTransmissionError: String? = null,
+        val wifi: SmallWifiHealth = SmallWifiHealth(),
     )
 
     private val _health = MutableStateFlow(SmallMeshHealth())

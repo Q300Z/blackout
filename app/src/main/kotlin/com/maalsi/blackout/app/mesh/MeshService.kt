@@ -1,6 +1,7 @@
 package com.maalsi.blackout.app.mesh
 
 import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,10 +17,12 @@ import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -42,6 +45,7 @@ import com.maalsi.blackout.p2p.AlertTemplates
 import com.maalsi.blackout.p2p.AlertV2
 import com.maalsi.blackout.p2p.AlertV2Codec
 import com.maalsi.blackout.p2p.AndroidBleTransport
+import com.maalsi.blackout.p2p.AndroidWifiDirectTransport
 import com.maalsi.blackout.p2p.DemoSigningKeys
 import com.maalsi.blackout.p2p.GossipConfig
 import com.maalsi.blackout.p2p.GossipEngine
@@ -66,6 +70,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
@@ -136,6 +141,7 @@ class MeshService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var transport: AndroidBleTransport? = null
+    private var wifiTransport: AndroidWifiDirectTransport? = null
     private var engine: GossipEngine? = null
     private var storeRef: AlertStore? = null
 
@@ -184,6 +190,39 @@ class MeshService : Service() {
     @Volatile
     private var bluetoothReceiverRegistered = false
 
+    /**
+     * Supervision de l'état Wi-Fi système : reconfiguration des transports
+     * lorsqu'un changement d'état Wi-Fi survient pendant que le moteur tourne.
+     */
+    private val wifiStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (isInitialStickyBroadcast) return
+            if (intent?.action != WifiManager.WIFI_STATE_CHANGED_ACTION) return
+            val state = intent.getIntExtra(
+                WifiManager.EXTRA_WIFI_STATE,
+                WifiManager.WIFI_STATE_UNKNOWN,
+            )
+            if (state != WifiManager.WIFI_STATE_ENABLED &&
+                state != WifiManager.WIFI_STATE_DISABLED
+            ) {
+                return
+            }
+            if (state == lastWifiState) return
+            lastWifiState = state
+            scope.launch {
+                if (engine != null && wifiDirectEnabledPref()) {
+                    reconfigureTransports()
+                }
+            }
+        }
+    }
+
+    @Volatile
+    private var wifiStateReceiverRegistered = false
+
+    @Volatile
+    private var lastWifiState: Int = WifiManager.WIFI_STATE_UNKNOWN
+
     /** Cached identity for PRESENCE records (refreshed reactively). */
     @Volatile private var deviceName: String = "MAALSI-????"
     @Volatile private var deviceAdmin: Boolean = false
@@ -214,6 +253,7 @@ class MeshService : Service() {
         // then (re)start the engine only if it is not running yet.
         startForegroundNotification()
         registerBluetoothReceiver()
+        registerWifiStateReceiver()
         if (engine == null) {
             scope.launch { bootIfPossible() }
         }
@@ -229,7 +269,14 @@ class MeshService : Service() {
         // runCatching: a failed registration must not prevent the service
         // from running — the scan supervision loop (audit fix 1) covers the
         // recovery paths anyway.
-        runCatching { registerReceiver(bluetoothReceiver, filter) }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                bluetoothReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
             .onSuccess { bluetoothReceiverRegistered = true }
             .onFailure { Log.w(TAG, "Bluetooth receiver registration failed: ${it.message}") }
     }
@@ -238,6 +285,27 @@ class MeshService : Service() {
         if (!bluetoothReceiverRegistered) return
         bluetoothReceiverRegistered = false
         runCatching { unregisterReceiver(bluetoothReceiver) }
+    }
+
+    private fun registerWifiStateReceiver() {
+        if (wifiStateReceiverRegistered) return
+        val filter = IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION)
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                wifiStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+            .onSuccess { wifiStateReceiverRegistered = true }
+            .onFailure { Log.w(TAG, "Wi-Fi state receiver registration failed: ${it.message}") }
+    }
+
+    private fun unregisterWifiStateReceiver() {
+        if (!wifiStateReceiverRegistered) return
+        wifiStateReceiverRegistered = false
+        runCatching { unregisterReceiver(wifiStateReceiver) }
     }
 
     /**
@@ -259,7 +327,7 @@ class MeshService : Service() {
      */
     private fun onBluetoothOff() {
         Log.i(TAG, "Bluetooth turned off — stopping mesh")
-        stopMesh(reason = "Bluetooth is off")
+        scope.launch { stopMesh(reason = "Bluetooth is off") }
     }
 
     /**
@@ -311,7 +379,8 @@ class MeshService : Service() {
                 Log.i(TAG, "mesh boot aborted: stopped while initializing")
                 return
             }
-            startEngine()
+            val wifiDirectEnabled = wifiDirectEnabledPref()
+            startEngine(wifiDirectEnabled)
             val detail = "Listening for signed alerts + encrypted messages over Bluetooth"
             updateMeshNotification("Mesh active", detail)
             MeshUiState.publishMeshRunning(true)
@@ -333,14 +402,25 @@ class MeshService : Service() {
      *   when the stop was user- or system-driven (audit fix 2: "Bluetooth
      *   is off" instead of the default toggle wording).
      */
-    private fun stopMesh(reason: String = "Mesh radio is turned off") {
+    private suspend fun stopMesh(reason: String = "Mesh radio is turned off") {
+        bootMutex.withLock {
+            stopMeshLocked(reason)
+        }
+    }
+
+    /** Arrêt effectif du moteur et des transports (appelé sous verrou [bootMutex]). */
+    private fun stopMeshLocked(reason: String = "Mesh radio is turned off") {
         bootGeneration.incrementAndGet()
         stopTracer()
         engineScope?.cancel()
         engineScope = null
+        engine?.stop()
+        wifiTransport?.close()
+        wifiTransport = null
         transport?.close()
         transport = null
         engine = null
+        flushingRowIds.clear()
         MeshUiState.publishMeshRunning(false)
         MeshUiState.publishTracerRunning(false)
         MeshUiState.publishQueue(emptyList())
@@ -381,15 +461,38 @@ class MeshService : Service() {
     private suspend fun tracerEnabledPref(): Boolean =
         tracerEnabledFlow(this).first()
 
+    private suspend fun wifiDirectEnabledPref(): Boolean =
+        wifiDirectEnabledFlow(this).first()
+
+    /**
+     * Redémarre proprement le moteur s'il est actif afin d'appliquer à chaud
+     * un changement de configuration des transports (ex. toggle Wi-Fi Direct).
+     */
+    private suspend fun reconfigureTransports() {
+        val wasActive = bootMutex.withLock {
+            if (engine == null) return@withLock false
+            stopMeshLocked(reason = "Reconfiguring transports…")
+            true
+        }
+        if (wasActive) {
+            bootIfPossible()
+        }
+    }
+
     override fun onDestroy() {
         bootGeneration.incrementAndGet()
         unregisterBluetoothReceiver()
+        unregisterWifiStateReceiver()
         scope.cancel()
         engineScope?.cancel()
         engineScope = null
+        engine?.stop()
+        wifiTransport?.close()
+        wifiTransport = null
         transport?.close()
         transport = null
         engine = null
+        flushingRowIds.clear()
         storeRef = null
         instance = null
         MeshUiState.publishMeshRunning(false)
@@ -428,10 +531,22 @@ class MeshService : Service() {
 
     // ---- engine wiring ----
 
-    private fun startEngine() {
+    private fun startEngine(wifiDirectEnabled: Boolean) {
         val engineScope = ensureEngineScope()
         val bleTransport = AndroidBleTransport(this)
         transport = bleTransport
+        // Transport Wi-Fi Direct hybride (API 29+ uniquement, piloté par le toggle DataStore).
+        val activeWifiTransport = if (wifiDirectEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            AndroidWifiDirectTransport(
+                context = this,
+                scope = engineScope,
+                localPresenceProvider = { engine?.buildSignedPresenceEnvelope() },
+                onLocalInviteReady = { invite -> engine?.sendWifiInvite(invite) },
+            )
+        } else {
+            null
+        }
+        wifiTransport = activeWifiTransport
         val alertStore = AppStores.alertStore(this)
         storeRef = alertStore
         val gossipEngine = GossipEngine(
@@ -443,7 +558,8 @@ class MeshService : Service() {
             onAlert = { alert -> notifyAlert(alert) },
             config = GossipConfig(
                 presenceIntervalMs = 10_000L,
-                initialPresenceDelayMs = 1_500L,
+                initialPresenceDelayMs = 200L,
+                startupPresenceDelaysMs = listOf(2_500L, 6_000L),
                 replyToUnknownSource = true,
             ),
             onMessageAck = { msgId -> handleMessageAck(msgId) },
@@ -510,6 +626,7 @@ class MeshService : Service() {
                 }
             },
             queuePersistence = FileQueuePersistence.create(filesDir),
+            wifiTransport = activeWifiTransport,
         )
         engine = gossipEngine
         gossipEngine.start(engineScope)
@@ -531,41 +648,81 @@ class MeshService : Service() {
                         chunksReceived = h.chunksReceived,
                         relayCount = h.relayCount,
                         lastTransmissionError = h.lastTransmissionError,
+                        wifi = MeshUiState.SmallWifiHealth(
+                            enabled = h.wifi.enabled,
+                            available = h.wifi.available,
+                            role = h.wifi.role,
+                            state = h.wifi.state,
+                            connectedPeers = h.wifi.connectedPeers,
+                            envelopesReceived = h.wifi.envelopesReceived,
+                            envelopesSent = h.wifi.envelopesSent,
+                            lastError = h.wifi.lastError,
+                        ),
                     ),
                 )
             }
         }
-        // DHT-lite registry → UI (Network screen): the registry is pull-based,
-        // so sample it every 2 s for a near-live view. Same pass runs the F5
-        // TOFU check (security fix #1: X25519 AND Ed25519 pins): the first
-        // keys seen for a deviceId are pinned (PeerKeyStore); a later key swap
-        // is a security event — SECURITY log + UI "Key changed" badge.
+        // Registre DHT-lite réactif → UI (écran Network) : collecte directe de
+        // peersFlow avec cache local des clés vérifiées pour ne lancer le
+        // contrôle TOFU (PeerKeyStore.checkPeer) que lorsqu'un pair apparaît ou
+        // change de clé X25519 / Ed25519.
         val loggedSubstitutions = mutableSetOf<String>()
+        val checkedPeerKeys = mutableMapOf<String, Pair<ByteArray?, ByteArray?>>()
+        var lastOnlineFingerprints = emptySet<String>()
+        var lastFlushAtMs = 0L
         engineScope.launch {
-            while (isActive) {
+            gossipEngine.registry.peersFlow.collect { rawPeers ->
                 val myFp = myPublicKey?.let { x25519Fingerprint(it) }
-                val peers = gossipEngine.registry.peers().filterNot { peer ->
+                val peers = rawPeers.filterNot { peer ->
                     myFp != null && peer.x25519Pub?.let { x25519Fingerprint(it) } == myFp
                 }
+                // Éviction des pairs disparus pour éviter une fuite mémoire en session longue.
+                val activeDeviceIds = peers.mapTo(HashSet(peers.size)) { it.deviceId }
+                checkedPeerKeys.keys.retainAll(activeDeviceIds)
+                loggedSubstitutions.retainAll { key ->
+                    key.substringBeforeLast('/') in activeDeviceIds
+                }
                 for (peer in peers) {
-                    val alert = PeerKeyStore.checkPeer(
-                        this@MeshService,
-                        peer.deviceId,
-                        peer.x25519Pub,
-                        peer.ed25519Pub,
-                    )
-                    if (alert != null && loggedSubstitutions.add("${alert.deviceId}/${alert.keyType}")) {
-                        Log.w(
-                            TAG,
-                            "SECURITY: device ${alert.deviceId} switched ${alert.keyType} key " +
-                                "(pinned value no longer matches) — possible identity " +
-                                "substitution (TOFU pin kept, UI badge shown)",
-                        )
+                    val prev = checkedPeerKeys[peer.deviceId]
+                    val keysUnchanged = prev != null &&
+                        prev.first.contentEquals(peer.x25519Pub) &&
+                        prev.second.contentEquals(peer.ed25519Pub)
+                    if (!keysUnchanged) {
+                        checkedPeerKeys[peer.deviceId] =
+                            peer.x25519Pub?.copyOf() to peer.ed25519Pub?.copyOf()
+                        val alert = withContext(Dispatchers.IO) {
+                            PeerKeyStore.checkPeer(
+                                this@MeshService,
+                                peer.deviceId,
+                                peer.x25519Pub,
+                                peer.ed25519Pub,
+                            )
+                        }
+                        if (alert != null && loggedSubstitutions.add("${alert.deviceId}/${alert.keyType}")) {
+                            Log.w(
+                                TAG,
+                                "SECURITY: device ${alert.deviceId} switched ${alert.keyType} key " +
+                                    "(pinned value no longer matches) — possible identity " +
+                                    "substitution (TOFU pin kept, UI badge shown)",
+                            )
+                        }
                     }
                 }
                 MeshUiState.publishRegistry(peers, System.currentTimeMillis())
-                flushOutboxForOnlinePeers(peers)
-                delay(2_000)
+
+                // Throttle du flush outbox : uniquement si un nouveau pair apparaît ou toutes les 2 s max.
+                val onlineFingerprints = peers.mapNotNullTo(HashSet()) { peer ->
+                    peer.x25519Pub?.let { x25519Fingerprint(it) }
+                }
+                val hasNewPeer = onlineFingerprints.any { it !in lastOnlineFingerprints }
+                val now = System.currentTimeMillis()
+                if (onlineFingerprints.isNotEmpty() && (hasNewPeer || now - lastFlushAtMs >= 2_000L)) {
+                    lastFlushAtMs = now
+                    withContext(Dispatchers.IO) {
+                        flushOutboxForOnlinePeers(peers)
+                    }
+                }
+                lastOnlineFingerprints = onlineFingerprints
             }
         }
     }
@@ -613,27 +770,40 @@ class MeshService : Service() {
         pendingAckByMsgId[msgId] = messageId
         val body = MessageCrypto.encrypt(priv, peerPub, msgId, text)
         val transmissionId = engine.sendMessage(body, "→ $peerName")
-        scope.launch {
-            val queue = this@MeshService.engine?.queue
-            if (queue == null) {
-                flushingRowIds.remove(messageId)
-                return@launch
-            }
-            val finalStatus = queue.items
-                .mapNotNull { items ->
-                    when (items.firstOrNull { it.id == transmissionId }?.state) {
-                        TransmissionState.DONE -> MessageRecord.STATUS_SENT
-                        TransmissionState.FAILED -> MessageRecord.STATUS_FAILED
-                        else -> null
+        ensureEngineScope().launch {
+            try {
+                val queue = this@MeshService.engine?.queue ?: return@launch
+                var waitingLinkNotified = false
+                val finalStatus = queue.items
+                    .mapNotNull { items ->
+                        when (items.firstOrNull { it.id == transmissionId }?.state) {
+                            TransmissionState.DONE -> MessageRecord.STATUS_SENT
+                            TransmissionState.FAILED -> MessageRecord.STATUS_FAILED
+                            TransmissionState.WAITING -> {
+                                // P4d: every link is down — the transmission is
+                                // parked and auto-retried; show the honest
+                                // "waiting for connection" mark in the thread
+                                // instead of a misleading "sending…".
+                                if (!waitingLinkNotified) {
+                                    waitingLinkNotified = true
+                                    AppStores.messageStore(this@MeshService)
+                                        .setStatus(messageId, MessageRecord.STATUS_WAITING_LINK)
+                                    MeshUiState.bumpMessages()
+                                }
+                                null // non-terminal: keep waiting for DONE/FAILED
+                            }
+                            else -> null
+                        }
                     }
+                    .first()
+                if (finalStatus == MessageRecord.STATUS_SENT && deliveredRowIds.contains(messageId)) {
+                    return@launch
                 }
-                .first()
-            flushingRowIds.remove(messageId)
-            if (finalStatus == MessageRecord.STATUS_SENT && deliveredRowIds.contains(messageId)) {
-                return@launch
+                AppStores.messageStore(this@MeshService).setStatus(messageId, finalStatus)
+                MeshUiState.bumpMessages()
+            } finally {
+                flushingRowIds.remove(messageId)
             }
-            AppStores.messageStore(this@MeshService).setStatus(messageId, finalStatus)
-            MeshUiState.bumpMessages()
         }
     }
 
@@ -844,15 +1014,26 @@ class MeshService : Service() {
 
     private fun startForegroundNotification() {
         createChannel()
-        val notification = meshNotification("Mesh active", "Starting the Bluetooth mesh…")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                MESH_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
+        val notification = if (engine != null) {
+            val current = MeshUiState.status.value
+            val title = if (current.active) "Mesh active" else "Mesh inactive"
+            meshNotification(title, current.detail)
         } else {
-            startForeground(MESH_NOTIFICATION_ID, notification)
+            meshNotification("Mesh active", "Starting the Bluetooth mesh…")
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    MESH_NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } else {
+                startForeground(MESH_NOTIFICATION_ID, notification)
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "startForeground refusé (SecurityException) : ${e.message}")
+            stopSelf()
         }
     }
 
@@ -862,7 +1043,7 @@ class MeshService : Service() {
     }
 
     private fun meshNotification(title: String, text: String): Notification =
-        Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder(this, CHANNEL_SERVICE_ID)
             .setSmallIcon(R.drawable.ic_mesh_notify)
             .setContentTitle(title)
             .setContentText(text)
@@ -883,6 +1064,18 @@ class MeshService : Service() {
                 },
             )
         }
+        if (manager.getNotificationChannel(CHANNEL_SERVICE_ID) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_SERVICE_ID,
+                    "Blackout! mesh service",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "Persistent status of the local Bluetooth/Wi-Fi Direct mesh service"
+                    setSound(null, null)
+                },
+            )
+        }
     }
 
     private fun mainActivityIntent(): PendingIntent = PendingIntent.getActivity(
@@ -900,9 +1093,25 @@ class MeshService : Service() {
 
     companion object {
         private const val TAG = "MeshService"
+        private val KEY_WIFI_DIRECT_ENABLED = booleanPreferencesKey("wifi_direct_enabled")
 
-        /** Notification channel for mesh alerts (persistent + incoming alerts). */
+        /** Flux réactif de la préférence d'activation du transport Wi-Fi Direct. */
+        fun wifiDirectEnabledFlow(context: Context): Flow<Boolean> =
+            context.meshSettingsStore.data.map { prefs -> prefs[KEY_WIFI_DIRECT_ENABLED] ?: true }
+
+        /** Met à jour le toggle Wi-Fi Direct et reconfigure les transports à chaud si actif. */
+        fun setWifiDirectEnabled(context: Context, enabled: Boolean) {
+            meshToggleScope.launch {
+                context.meshSettingsStore.edit { it[KEY_WIFI_DIRECT_ENABLED] = enabled }
+                instance?.reconfigureTransports()
+            }
+        }
+
+        /** Notification channel for mesh alerts (incoming alerts + private messages). */
         const val CHANNEL_ID = "blackout_alerts"
+
+        /** Canal dédié à la notification persistante du service foreground (silencieux). */
+        const val CHANNEL_SERVICE_ID = "blackout_mesh_service"
 
         private const val MESH_NOTIFICATION_ID = 1
 
@@ -948,7 +1157,19 @@ class MeshService : Service() {
 
         /** Start the mesh service if needed (call from the UI — foreground-safe). */
         fun ensureRunning(context: Context) {
-            context.startForegroundService(Intent(context, MeshService::class.java))
+            try {
+                context.startForegroundService(Intent(context, MeshService::class.java))
+            } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    Log.w(TAG, "Démarrage FGS refusé par le système : ${e.message}")
+                } else if (e is SecurityException) {
+                    Log.w(TAG, "Permission manquante pour démarrer le FGS : ${e.message}")
+                } else {
+                    throw e
+                }
+            }
         }
 
         /**

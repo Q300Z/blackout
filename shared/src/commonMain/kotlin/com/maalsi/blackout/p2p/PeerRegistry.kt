@@ -1,5 +1,8 @@
 package com.maalsi.blackout.p2p
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -100,6 +103,22 @@ class PeerRegistry(
     /** Secondary index: every deviceId seen for a peer → its entry key. */
     private val deviceIdIndex = mutableMapOf<String, String>()
 
+    /** Horodatage de la dernière publication du flux lors d'un scan (anti-tempête 10-30 Hz). */
+    private var lastScanPublishAtMs = 0L
+
+    private val _peersFlow = MutableStateFlow<List<Entry>>(emptyList())
+
+    /** Flux réactif des pairs actifs triés par dernière détection décroissante. */
+    val peersFlow: StateFlow<List<Entry>> = _peersFlow.asStateFlow()
+
+    /** Publie la liste des pairs non expirés dans [_peersFlow] (appelant sous [mutex]). */
+    private fun publishLocked(now: Long = nowMs()) {
+        lastScanPublishAtMs = now
+        _peersFlow.value = entries.values
+            .filter { now - it.lastSeenAt <= ttlMs }
+            .sortedByDescending { it.lastSeenAt }
+    }
+
     /** Scan feed: refresh liveness/signal; keep any known identity fields. */
     suspend fun touchFromScan(deviceId: String, rssi: Int) {
         mutex.withLock {
@@ -108,6 +127,7 @@ class PeerRegistry(
             // entry (RPA rotation of a known peer); otherwise key = deviceId.
             val key = deviceIdIndex[deviceId] ?: deviceId
             val existing = entries[key]
+            val isNew = existing == null
             entries[key] = if (existing != null) {
                 existing.copy(deviceId = deviceId, lastSeenAt = now, rssi = rssi)
             } else {
@@ -116,6 +136,9 @@ class PeerRegistry(
                     lastSeenAt = now, rssi = rssi)
             }
             deviceIdIndex[deviceId] = key
+            if (isNew || now - lastScanPublishAtMs >= 1_000L) {
+                publishLocked(now)
+            }
         }
     }
 
@@ -164,6 +187,7 @@ class PeerRegistry(
                     verified = signed && verified)
             }
             deviceIdIndex[deviceId] = key
+            publishLocked(now)
         }
     }
 
@@ -202,18 +226,40 @@ class PeerRegistry(
         return fingerprint
     }
 
+    /** Supprime les entrées expirées de [entries] et [deviceIdIndex] sous [mutex]. */
+    private fun pruneExpiredLocked(now: Long): Int {
+        var removed = 0
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext()) {
+            val expired = iterator.next()
+            if (now - expired.value.lastSeenAt > ttlMs) {
+                val staleKey = expired.key
+                iterator.remove()
+                deviceIdIndex.values.removeAll { it == staleKey }
+                removed++
+            }
+        }
+        return removed
+    }
+
+    /** Purge explicitement les pairs expirés et publie le flux si au moins une entrée a été retirée. */
+    suspend fun pruneExpired(): Int {
+        val now = nowMs()
+        return mutex.withLock {
+            val removed = pruneExpiredLocked(now)
+            if (removed > 0) {
+                publishLocked(now)
+            }
+            removed
+        }
+    }
+
     /** Live entries (pruned), most recently seen first. */
     suspend fun peers(): List<Entry> {
         val now = nowMs()
         return mutex.withLock {
-            val iterator = entries.entries.iterator()
-            while (iterator.hasNext()) {
-                val expired = iterator.next()
-                if (now - expired.value.lastSeenAt > ttlMs) {
-                    val staleKey = expired.key
-                    iterator.remove()
-                    deviceIdIndex.values.removeAll { it == staleKey }
-                }
+            if (pruneExpiredLocked(now) > 0) {
+                publishLocked(now)
             }
             entries.values.sortedByDescending { it.lastSeenAt }
         }
@@ -237,6 +283,7 @@ class PeerRegistry(
             val key = deviceIdIndex.remove(deviceId) ?: return
             if (entries[key]?.x25519Pub == null) {
                 entries.remove(key)
+                publishLocked()
             }
         }
     }
@@ -244,5 +291,7 @@ class PeerRegistry(
     suspend fun clear() = mutex.withLock {
         entries.clear()
         deviceIdIndex.clear()
+        lastScanPublishAtMs = 0L
+        _peersFlow.value = emptyList()
     }
 }

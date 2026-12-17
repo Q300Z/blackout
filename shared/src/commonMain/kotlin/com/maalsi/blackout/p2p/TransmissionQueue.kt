@@ -23,8 +23,12 @@ enum class TransmissionKind {
 }
 
 /** State machine (docs/P4A-PLAN.md §8): QUEUED → BROADCASTING i/n → DONE | FAILED.
- *  RELAY items stay in RELAYING while they rebroadcast (hop+1, ~12 s). */
-enum class TransmissionState { QUEUED, BROADCASTING, RELAYING, DONE, FAILED }
+ *  RELAY items stay in RELAYING while they rebroadcast (hop+1, ~12 s).
+ *  P4d: a user-visible job that failed because every link was down (phone
+ *  asleep, Wi-Fi Direct group gone, BLE throttled) goes QUEUED → WAITING
+ *  (non-terminal → persisted) and is re-enqueued when its backoff elapses or
+ *  the Wi-Fi Direct link comes back up. */
+enum class TransmissionState { QUEUED, BROADCASTING, RELAYING, WAITING, DONE, FAILED }
 
 /** Terminal states: the job is finished and its envelope can be evicted. */
 val TransmissionState.isTerminal: Boolean
@@ -80,6 +84,8 @@ data class TransmissionItem(
     val startedAtMs: Long,
     val endedAtMs: Long?,
     val attempts: Int,
+    /** P4d: wall-clock of the next automatic retry (WAITING state only, 0 otherwise). */
+    val retryAtMs: Long = 0,
 ) {
     val isFinished: Boolean get() = state == TransmissionState.DONE || state == TransmissionState.FAILED
     val isSuccess: Boolean get() = state == TransmissionState.DONE
@@ -99,6 +105,10 @@ class TransmissionJob(
     /** Review §7.6: when the job reached a terminal state (0 = still active)
      *  — drives the age-based eviction of DONE/FAILED jobs. */
     var endedAtMs: Long = 0,
+    /** Identifiant source à exclure lors d'un relai (évite la boucle de réémission). */
+    val excludeSourceId: String? = null,
+    /** P4d: wall-clock of the next automatic retry while WAITING (0 otherwise). */
+    var retryAtMs: Long = 0,
 )
 
 /**
@@ -129,9 +139,18 @@ class TransmissionQueue(
      */
     suspend fun restore() {
         val persisted = persistence?.load() ?: return
-        for (p in persisted.take(MAX_JOBS)) {
-            enqueue(p.kind, p.label, p.envelope, p.durationMs)
+        if (persisted.isEmpty()) return
+        val restoredJobs = mutableListOf<TransmissionJob>()
+        mutex.withLock {
+            val now = nowMs()
+            for (p in persisted.take(MAX_JOBS)) {
+                restoredJobs += enqueueLocked(p.kind, p.label, p.envelope, p.durationMs, null, now)
+            }
         }
+        for (job in restoredJobs) {
+            channel.trySend(job)
+        }
+        persistSnapshot()
     }
 
     /** Visible queue (newest first), capped at [MAX_VISIBLE]. */
@@ -147,24 +166,41 @@ class TransmissionQueue(
 
     /** Enqueue without blocking the caller's work. Returns the item id
      *  (for progress updates). */
-    suspend fun enqueue(kind: TransmissionKind, label: String, envelope: ByteArray, durationMs: Long): Long {
-        val id: Long
-        val job: TransmissionJob
-        mutex.withLock {
-            id = nextId++
-            job = TransmissionJob(id, kind, label, envelope, durationMs)
-            jobs[id] = job
-            evictOldJobsLocked()
-            val item = TransmissionItem(
-                id = id, kind = kind, label = label,
-                state = TransmissionState.QUEUED, chunkDone = 0, chunkTotal = 0,
-                startedAtMs = nowMs(), endedAtMs = null, attempts = 0,
-            )
-            _items.value = (listOf(item) + _items.value).take(MAX_VISIBLE)
+    suspend fun enqueue(
+        kind: TransmissionKind,
+        label: String,
+        envelope: ByteArray,
+        durationMs: Long,
+        excludeSourceId: String? = null,
+    ): Long {
+        val job = mutex.withLock {
+            enqueueLocked(kind, label, envelope, durationMs, excludeSourceId, nowMs())
         }
         channel.trySend(job)
         persistSnapshot()
-        return id
+        return job.id
+    }
+
+    /** Insère un job dans le store et publie l'élément visible associé (appelant sous [mutex]). */
+    private fun enqueueLocked(
+        kind: TransmissionKind,
+        label: String,
+        envelope: ByteArray,
+        durationMs: Long,
+        excludeSourceId: String?,
+        now: Long,
+    ): TransmissionJob {
+        val id = nextId++
+        val job = TransmissionJob(id, kind, label, envelope, durationMs, excludeSourceId = excludeSourceId)
+        jobs[id] = job
+        evictOldJobsLocked()
+        val item = TransmissionItem(
+            id = id, kind = kind, label = label,
+            state = TransmissionState.QUEUED, chunkDone = 0, chunkTotal = 0,
+            startedAtMs = now, endedAtMs = null, attempts = 0,
+        )
+        _items.value = (listOf(item) + _items.value).take(MAX_VISIBLE)
+        return job
     }
 
     /** Worker: suspends until the next job is available. */
@@ -199,23 +235,79 @@ class TransmissionQueue(
         persistSnapshot()
     }
 
-    /** Re-enqueue a FAILED item (retry), attempts bumped. Returns false when
-     *  the id is unknown or not FAILED. */
-    suspend fun retry(id: Long): Boolean {
-        val job = mutex.withLock { jobs[id] } ?: return false
-        val canRetry = mutex.withLock {
-            _items.value.firstOrNull { it.id == id }?.state == TransmissionState.FAILED
+    /**
+     * P4d — park a failed user-visible transmission in WAITING (non-terminal,
+     * therefore persisted: it survives process death) and re-enqueue it once
+     * [retryAtMs] has elapsed — or immediately when [retryDueWaiting] is
+     * called with `force` because the Wi-Fi Direct link just came back up.
+     * Returns false when the id is unknown or already terminal.
+     */
+    suspend fun scheduleRetry(id: Long, retryAtMs: Long): Boolean {
+        busy = false
+        val updated = mutex.withLock {
+            val job = jobs[id] ?: return@withLock false
+            if (job.state.isTerminal) return@withLock false
+            // NB: attempts is NOT bumped here — it counts actual send attempts
+            // (bumped by [retry] when the job is re-enqueued). The engine asks
+            // the policy for delay(attempts + 1) = delay of the NEXT attempt.
+            job.state = TransmissionState.WAITING
+            job.retryAtMs = retryAtMs
+            job.endedAtMs = 0
+            val item = TransmissionItem(
+                id = job.id, kind = job.kind, label = job.label,
+                state = TransmissionState.WAITING, chunkDone = 0, chunkTotal = 0,
+                startedAtMs = nowMs(), endedAtMs = null, attempts = job.attempts,
+                retryAtMs = retryAtMs,
+            )
+            _items.value = _items.value.map { if (it.id == id) item else it }
+            true
         }
-        if (!canRetry) return false
-        job.attempts += 1
-        job.state = TransmissionState.QUEUED
-        val item = TransmissionItem(
-            id = job.id, kind = job.kind, label = job.label,
-            state = TransmissionState.QUEUED, chunkDone = 0, chunkTotal = 0,
-            startedAtMs = nowMs(), endedAtMs = null, attempts = job.attempts,
-        )
-        channel.trySend(job)
-        update(id) { item }
+        if (updated) persistSnapshot()
+        return updated
+    }
+
+    /**
+     * P4d — re-enqueue WAITING jobs whose backoff elapsed, or ALL WAITING
+     * jobs when [force] (the Wi-Fi Direct link just came back: retry now
+     * instead of waiting for the backoff). Returns the number re-enqueued.
+     */
+    suspend fun retryDueWaiting(force: Boolean): Int {
+        val dueIds = mutex.withLock {
+            jobs.values
+                .filter {
+                    it.state == TransmissionState.WAITING &&
+                        (force || it.retryAtMs in 1..nowMs())
+                }
+                .map { it.id }
+        }
+        var requeued = 0
+        for (id in dueIds) {
+            if (retry(id)) requeued++
+        }
+        return requeued
+    }
+
+    /** Re-enqueue a FAILED or WAITING item (manual retry / supervisor),
+     *  attempts bumped. Returns false when the id is unknown or not retryable. */
+    suspend fun retry(id: Long): Boolean {
+        val jobToRetry = mutex.withLock {
+            val job = jobs[id] ?: return false
+            val state = _items.value.firstOrNull { it.id == id }?.state
+            val canRetry = state == TransmissionState.FAILED || state == TransmissionState.WAITING
+            if (!canRetry) return false
+            job.attempts += 1
+            job.state = TransmissionState.QUEUED
+            job.endedAtMs = 0
+            job.retryAtMs = 0
+            val item = TransmissionItem(
+                id = job.id, kind = job.kind, label = job.label,
+                state = TransmissionState.QUEUED, chunkDone = 0, chunkTotal = 0,
+                startedAtMs = nowMs(), endedAtMs = null, attempts = job.attempts,
+            )
+            _items.value = _items.value.map { if (it.id == id) item else it }
+            job
+        }
+        channel.trySend(jobToRetry)
         persistSnapshot()
         return true
     }

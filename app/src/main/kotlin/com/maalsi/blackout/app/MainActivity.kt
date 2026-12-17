@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.maalsi.blackout.app.mesh.MeshService
 import com.maalsi.blackout.app.mesh.isBatteryPromptShown
+import com.maalsi.blackout.app.mesh.isIgnoringBatteryOptimizations
 import com.maalsi.blackout.app.mesh.markBatteryPromptShown
 import com.maalsi.blackout.app.navigation.BlackoutApp
 import com.maalsi.blackout.app.theme.BlackoutTheme
@@ -33,6 +34,7 @@ class MainActivity : ComponentActivity() {
     private val meshPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             MeshService.ensureRunning(this)
+            maybeShowBatteryPrompt()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -44,7 +46,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         requestMeshPermissionsThenStartMesh()
-        maybeShowBatteryPrompt()
     }
 
     /**
@@ -56,16 +57,19 @@ class MainActivity : ComponentActivity() {
      * between does not re-prompt.
      */
     private fun maybeShowBatteryPrompt() {
+        // Ne pas solliciter l'utilisateur si l'exemption batterie est déjà accordée.
+        if (isIgnoringBatteryOptimizations(this)) return
         lifecycleScope.launch {
             val alreadyShown =
                 withContext(Dispatchers.IO) { isBatteryPromptShown(this@MainActivity) }
             if (alreadyShown) return@launch
-            markBatteryPromptShown(this@MainActivity)
             try {
                 startActivity(
                     Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                         .setData(Uri.parse("package:$packageName")),
                 )
+                // Marquer comme affiché uniquement après ouverture réussie de l'écran système.
+                markBatteryPromptShown(this@MainActivity)
             } catch (_: ActivityNotFoundException) {
                 // Some OEMs strip this settings screen — the permanent
                 // Settings entry covers them.
@@ -77,6 +81,7 @@ class MainActivity : ComponentActivity() {
         val missing = missingRuntimePermissions()
         if (missing.isEmpty()) {
             MeshService.ensureRunning(this)
+            maybeShowBatteryPrompt()
         } else {
             meshPermissionLauncher.launch(missing.toTypedArray())
         }
@@ -94,22 +99,25 @@ class MainActivity : ComponentActivity() {
                     missing += permission
                 }
             }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // API 33+ : notifications + appareils Wi-Fi à proximité (remplace la localisation).
+            for (permission in arrayOf(
+                Manifest.permission.POST_NOTIFICATIONS,
+                Manifest.permission.NEARBY_WIFI_DEVICES,
+            )) {
+                if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                    missing += permission
+                }
+            }
         } else {
-            // API <= 30: BLE scanning (and thus the whole mesh) requires fine
-            // location — MeshService.meshProblem() refuses to start without
-            // it, so it must be requested at runtime here. (On API 31+ the
-            // tracer asks for it on demand from Settings/Thread screens.)
+            // API <= 32 : Wi-Fi Direct (API 29–32) et scan BLE (API <= 30) exigent
+            // la localisation précise au runtime.
             if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
                 missing += Manifest.permission.ACCESS_FINE_LOCATION
             }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            missing += Manifest.permission.POST_NOTIFICATIONS
         }
         return missing
     }

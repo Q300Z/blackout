@@ -21,9 +21,11 @@ data class MessageRecord(
     val readAtMs: Long?,
     /**
      * F6: local transmission state. OUT: [STATUS_PENDING] while queued,
-     * [STATUS_SENT] once broadcast done, [STATUS_FAILED] on failure. IN is
-     * always [STATUS_SENT] (it arrived). There is NO wire ACK in the
-     * protocol, so SENT means "handed to the mesh" — never "received".
+     * [STATUS_SENT] once broadcast done, [STATUS_FAILED] on failure,
+     * [STATUS_WAITING_LINK] (P4d) while the transmission is parked waiting
+     * for a mesh link to come back (auto-retried with backoff). IN is
+     * always [STATUS_SENT] (it arrived); [STATUS_DELIVERED] upgrades OUT
+     * once the peer emits its wire ACK.
      */
     val status: Int = STATUS_SENT,
 ) {
@@ -36,6 +38,10 @@ data class MessageRecord(
         const val STATUS_FAILED: Int = 2
         const val STATUS_WAITING_PEER: Int = 3
         const val STATUS_DELIVERED: Int = 4
+
+        /** P4d: every link is down — the transmission is parked in WAITING and
+         *  will be retried automatically (blinking "waiting" mark in the UI). */
+        const val STATUS_WAITING_LINK: Int = 5
     }
 }
 

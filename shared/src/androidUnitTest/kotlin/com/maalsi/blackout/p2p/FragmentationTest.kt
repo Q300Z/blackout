@@ -109,4 +109,56 @@ class FragmentationTest {
         }
         assertContentEquals(dataB, result)
     }
+
+    @Test
+    fun midRoundArrivalAssemblesWithoutLosingCollectedSlices() {
+        var now = 0L
+        val asm = assembler { now }
+        val data = ByteArray(150) { (it * 7 % 251).toByte() }
+        val chunks = Fragmenter.fragment(data)
+        assertEquals(8, chunks.size)
+
+        // Réception des chunks 3..7 à t = 100..500.
+        for (seq in 3..7) {
+            now = (seq - 2) * 100L
+            assertNull(asm.offer("PEER", chunks[seq]))
+        }
+
+        // Réception des chunks 0..2 à t = 600..800 : ne doit pas purger 3..7.
+        now = 600L
+        assertNull(asm.offer("PEER", chunks[0]))
+        now = 700L
+        assertNull(asm.offer("PEER", chunks[1]))
+        now = 800L
+        val assembled = asm.offer("PEER", chunks[2])
+        assertContentEquals(data, assembled)
+    }
+
+    @Test
+    fun singleChunkExtendedDoesNotCorruptInFlightLegacyAssembly() {
+        val asm = assembler()
+        val legacyData = ByteArray(150) { (it * 5 % 251).toByte() }
+        val legacyChunks = Fragmenter.fragment(legacyData)
+        assertEquals(8, legacyChunks.size)
+
+        // Réception des 4 premiers chunks legacy.
+        for (seq in 0..3) {
+            assertNull(asm.offer("PEER", legacyChunks[seq]))
+        }
+
+        // Réception d'un paquet BLE 5 extended 1-chunk au milieu de l'assemblage legacy.
+        val extPayload = ByteArray(10) { 0x7F }
+        val extChunk = ByteArray(Fragmenter.HEADER_SIZE + extPayload.size).apply {
+            this[0] = 1 // total = 1
+            this[1] = 0 // seq = 0
+            extPayload.copyInto(this, Fragmenter.HEADER_SIZE)
+        }
+        assertContentEquals(extPayload, asm.offer("PEER", extChunk))
+
+        // La suite des chunks legacy doit terminer l'assemblage sans perte des 4 premiers.
+        for (seq in 4..6) {
+            assertNull(asm.offer("PEER", legacyChunks[seq]))
+        }
+        assertContentEquals(legacyData, asm.offer("PEER", legacyChunks[7]))
+    }
 }

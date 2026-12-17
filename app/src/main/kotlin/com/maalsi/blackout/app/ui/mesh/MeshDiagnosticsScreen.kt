@@ -1,5 +1,6 @@
 package com.maalsi.blackout.app.ui.mesh
 
+import android.bluetooth.le.AdvertisingSetParameters
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,7 +41,7 @@ import com.maalsi.blackout.app.ui.common.SpacerHeight
 fun MeshDiagnosticsScreen(navController: NavHostController) {
     val context = LocalContext.current
     val isAdmin by MeshIdentity.adminFlow(context)
-        .collectAsState(initial = false)
+        .collectAsState(initial = null)
     val health by MeshUiState.health.collectAsState()
     val status by MeshUiState.status.collectAsState()
     val peers by MeshUiState.registry.collectAsState()
@@ -60,11 +61,16 @@ fun MeshDiagnosticsScreen(navController: NavHostController) {
                 subtitle = "Live radio and relay telemetry for troubleshooting",
             )
 
-            if (!isAdmin) {
-                // Security fix #2: hard gate — telemetry is admin-only, even
-                // when reached via back stack or deep link.
-                AdminOnlyPanel(navController)
-                return@ScreenBackground
+            // Évite le flash d'un frame de AdminOnlyPanel tant que adminFlow n'a pas émis.
+            when (isAdmin) {
+                null -> return@ScreenBackground
+                false -> {
+                    // Security fix #2: hard gate — telemetry is admin-only, even
+                    // when reached via back stack or deep link.
+                    AdminOnlyPanel(navController)
+                    return@ScreenBackground
+                }
+                true -> Unit
             }
 
             MaalsiCard(withBorder = false) {
@@ -113,7 +119,50 @@ fun MeshDiagnosticsScreen(navController: NavHostController) {
                 )
             }
 
-            MaalsiCard(withBorder = health.lastScanError != null) {
+            // Carte de télémétrie Wi-Fi Direct (état, rôle, pairs TCP, compteurs et dernière erreur).
+            MaalsiCard(withBorder = health.wifi.lastError != null) {
+                SectionTitle("Wi-Fi Direct")
+                DiagRow(
+                    label = "Enabled",
+                    value = if (health.wifi.enabled) "On" else "Off",
+                    ok = if (health.wifi.enabled) true else null,
+                )
+                DiagRow(
+                    label = "Available",
+                    value = if (health.wifi.available) "Ready" else "Unavailable",
+                    ok = if (!health.wifi.enabled) null else health.wifi.available,
+                )
+                DiagRow(
+                    label = "Role",
+                    value = health.wifi.role,
+                    ok = null,
+                )
+                DiagRow(
+                    label = "State",
+                    value = health.wifi.state,
+                    ok = null,
+                )
+                DiagRow(
+                    label = "Connected TCP peers",
+                    value = health.wifi.connectedPeers.toString(),
+                    ok = null,
+                )
+                DiagRow(
+                    label = "Envelopes RX / TX",
+                    value = "${health.wifi.envelopesReceived} / ${health.wifi.envelopesSent}",
+                    ok = null,
+                )
+                if (health.wifi.lastError != null) {
+                    DiagRow(
+                        label = "Last error",
+                        value = health.wifi.lastError.orEmpty(),
+                        ok = false,
+                        wrapValue = true,
+                    )
+                }
+            }
+
+            MaalsiCard(withBorder = health.lastScanError != null || health.lastTransmissionError != null) {
                 SectionTitle("Errors")
                 if (health.lastScanError == null && health.lastTransmissionError == null) {
                     Text(
@@ -126,7 +175,7 @@ fun MeshDiagnosticsScreen(navController: NavHostController) {
                         DiagRow(
                             label = "Last scan error" +
                                 (if (health.lastErrorAtMs > 0) {
-                                    " · ${agoLabel(System.currentTimeMillis() - health.lastErrorAtMs)} ago"
+                                    " · ${agoLabel((System.currentTimeMillis() - health.lastErrorAtMs).coerceAtLeast(0L))} ago"
                                 } else ""),
                             value = health.lastScanError.orEmpty(),
                             ok = false,
@@ -195,13 +244,14 @@ private fun DiagRow(
     } else {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 color = BlackoutColors.TextMuted,
+                modifier = Modifier.weight(1f, fill = false),
             )
             Text(
                 text = value,
@@ -223,12 +273,12 @@ private fun DetailText(text: String) {
     SpacerHeight(6.dp)
 }
 
-/** Human label for [AdvertiseSettings.ADVERTISE_TX_POWER_*] constants. */
+/** Libellé lisible pour les constantes `AdvertisingSetParameters.TX_POWER_*`. */
 private fun txPowerLabel(level: Int?): String = when (level) {
     null -> "—"
-    0 -> "Ultra low"
-    1 -> "Low"
-    2 -> "Medium"
-    3 -> "High"
-    else -> "Level $level"
+    AdvertisingSetParameters.TX_POWER_HIGH -> "High (1 dBm)"
+    AdvertisingSetParameters.TX_POWER_MEDIUM -> "Medium (-7 dBm)"
+    AdvertisingSetParameters.TX_POWER_LOW -> "Low (-15 dBm)"
+    AdvertisingSetParameters.TX_POWER_ULTRA_LOW -> "Ultra low (-21 dBm)"
+    else -> "$level dBm"
 }

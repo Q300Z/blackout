@@ -38,8 +38,17 @@ object EnvelopeV2 {
     /** Delivery acknowledgement for a decrypted private message (8-byte msgId LE). */
     const val TYPE_ACK: Int = 0x04
 
+    /** Invitation de connexion Wi-Fi P2P (P4c). */
+    const val TYPE_WIFI_INVITE: Int = 0x05
+
     fun wrap(type: Int, hops: Int, body: ByteArray): ByteArray {
-        require(type == TYPE_ALERT || type == TYPE_PRESENCE || type == TYPE_MESSAGE || type == TYPE_ACK) {
+        require(
+            type == TYPE_ALERT ||
+                type == TYPE_PRESENCE ||
+                type == TYPE_MESSAGE ||
+                type == TYPE_ACK ||
+                type == TYPE_WIFI_INVITE,
+        ) {
             "bad envelope type $type"
         }
         require(hops in 0..255) { "bad hop count $hops" }
@@ -59,7 +68,15 @@ object EnvelopeV2 {
         if (bytes.size < HEADER_SIZE + 1) return null
         if (bytes[0].toInt() and 0xFF != VERSION) return null
         val type = bytes[1].toInt() and 0xFF
-        if (type != TYPE_ALERT && type != TYPE_PRESENCE && type != TYPE_MESSAGE && type != TYPE_ACK) return null
+        if (
+            type != TYPE_ALERT &&
+            type != TYPE_PRESENCE &&
+            type != TYPE_MESSAGE &&
+            type != TYPE_ACK &&
+            type != TYPE_WIFI_INVITE
+        ) {
+            return null
+        }
         return EnvelopeV2Body(
             type = type,
             hops = bytes[2].toInt() and 0xFF,

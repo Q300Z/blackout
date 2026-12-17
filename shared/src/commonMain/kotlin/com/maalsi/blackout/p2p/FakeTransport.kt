@@ -32,8 +32,15 @@ class FakeTransport : BleTransport {
      */
     val appliedIntervals: MutableList<Long> = mutableListOf()
 
-    override fun applyAdvertisingIntervalMs(intervalMs: Long) {
+    override suspend fun applyAdvertisingIntervalMs(intervalMs: Long) {
         appliedIntervals += intervalMs
+    }
+
+    /** Compteur de tests pour le nombre d'arrêts d'extended advertising. */
+    var extendedStops: Int = 0
+
+    override suspend fun stopExtendedAdvertising() {
+        extendedStops++
     }
 
     /**

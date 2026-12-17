@@ -41,7 +41,8 @@ interface BleTransport {
 
     /**
      * Audit fix 1/4 — diagnostics: TX power level of the currently active
-     * advertising set (`AdvertiseSettings.ADVERTISE_TX_POWER_*` constant);
+     * advertising set (`AdvertiseSettings.ADVERTISE_TX_POWER_*` or
+     * `AdvertisingSetParameters.TX_POWER_*` constant);
      * null when no set is advertising. Sampled by the engine's health pump.
      */
     val advertisingTxPowerLevel: Int? get() = null
@@ -52,7 +53,16 @@ interface BleTransport {
      * [AdvertiseScheduler]). Default is a no-op for transports that keep a
      * fixed interval or have no advertising set.
      */
-    fun applyAdvertisingIntervalMs(intervalMs: Long) {}
+    suspend fun applyAdvertisingIntervalMs(intervalMs: Long) {}
+
+    /** Indique si le contrôleur supporte l'envoi d'enveloppes BLE 5 non fragmentées. */
+    val supportsExtendedPayload: Boolean get() = false
+
+    /** Envoie une enveloppe complète en un seul paquet BLE 5 Extended Advertising. */
+    suspend fun sendExtendedEnvelope(envelope: ByteArray) {}
+
+    /** Arrête la diffusion BLE 5 Extended Advertising en cours (no-op par défaut). */
+    suspend fun stopExtendedAdvertising() {}
 
     fun close()
 }

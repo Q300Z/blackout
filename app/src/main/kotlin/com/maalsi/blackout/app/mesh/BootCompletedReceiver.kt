@@ -3,6 +3,7 @@ package com.maalsi.blackout.app.mesh
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 
 /**
  * F7a fix — restart the mesh after a device reboot / process kill.
@@ -26,6 +27,16 @@ class BootCompletedReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        MeshService.ensureRunning(context)
+        try {
+            MeshService.ensureRunning(context)
+        } catch (e: Exception) {
+            // Android 12–17 / Samsung Deep Sleep : le démarrage FGS depuis BOOT_COMPLETED
+            // peut être refusé (ForegroundServiceStartNotAllowedException ou SecurityException).
+            Log.w(TAG, "Impossible de démarrer MeshService après boot : ${e.message}", e)
+        }
+    }
+
+    private companion object {
+        private const val TAG = "BootCompletedReceiver"
     }
 }

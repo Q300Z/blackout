@@ -73,6 +73,7 @@ class FragmentAssembler(
         var total: Int,
         val slices: MutableMap<Int, ByteArray>,
         var firstSeenAt: Long,
+        var lastSliceAt: Long = firstSeenAt,
     )
 
     private val partials = mutableMapOf<String, Partial>()
@@ -87,8 +88,16 @@ class FragmentAssembler(
         if (total == 0 || total > Fragmenter.MAX_TOTAL || seq >= total) return null
 
         val slice = chunk.copyOfRange(Fragmenter.HEADER_SIZE, chunk.size)
+        // Paquet BLE 5 extended 1-chunk : retourner immédiatement sans perturber un assemblage legacy multi-chunks en cours.
+        if (total == 1) return slice
         val partial = partials.getOrPut(sourceId) { Partial(total, mutableMapOf(), now) }
-        val staleTrailingRestart = seq == 0 && 0 !in partial.slices && (total - 1) in partial.slices
+        // Ne purger sur reprise à seq == 0 que si un seul chunk de fin traînait
+        // ou si le fragment précédent est inactif depuis plus de 600 ms ;
+        // sinon (arrivée mi-round dans le même burst), conserver les slices déjà reçues.
+        val staleTrailingRestart = seq == 0 &&
+            0 !in partial.slices &&
+            (total - 1) in partial.slices &&
+            (partial.slices.size == 1 || (now - partial.lastSliceAt > 600L))
         val differentSlice = partial.slices[seq]?.let { !it.contentEquals(slice) } == true
         if (partial.total != total || staleTrailingRestart || differentSlice) {
             // New burst or different in-flight message from the same source: restart cleanly.
@@ -97,6 +106,7 @@ class FragmentAssembler(
         }
         partial.total = total
         partial.slices[seq] = slice
+        partial.lastSliceAt = now
 
         if (partial.slices.size == partial.total) {
             partials.remove(sourceId)

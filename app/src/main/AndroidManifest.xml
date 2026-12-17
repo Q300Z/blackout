@@ -49,7 +49,20 @@
          SecurityException on startActivity (we only catch ActivityNotFound). -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- No INTERNET permission: P1 is fully offline by design. -->
+    <!-- Permission INTERNET exigée par le noyau Android (AID_INET) pour ouvrir
+         les sockets TCP locaux Wi-Fi Direct (192.168.49.x sur p2p-wlan0-0) ;
+         aucun appel WAN/Internet n'est effectué. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Permissions Wi-Fi Direct pour le transport hybride P2P local. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-feature
+        android:name="android.hardware.wifi.direct"
+        android:required="false" />
 
     <!-- No adb/cloud backup (allowBackup=false): the app stores X25519
          private keys (DataStore), plaintext messages and shared positions

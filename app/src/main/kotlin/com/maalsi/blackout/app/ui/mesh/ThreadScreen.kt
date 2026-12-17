@@ -67,6 +67,7 @@ import com.maalsi.blackout.app.mesh.MeshUiState
 import com.maalsi.blackout.app.navigation.Routes
 import com.maalsi.blackout.app.theme.BlackoutColors
 import com.maalsi.blackout.app.theme.ScreenBackground
+import com.maalsi.blackout.app.ui.common.blinking
 import com.maalsi.blackout.data.MessageRecord
 import com.maalsi.blackout.p2p.x25519Fingerprint
 import java.text.SimpleDateFormat
@@ -491,6 +492,13 @@ private fun MessageBubble(
                         text = mark,
                         style = MaterialTheme.typography.labelSmall,
                         color = color,
+                        // P4d: slow blink while the transmission is parked
+                        // waiting for a mesh link (auto-retry is on).
+                        modifier = if (record.status == MessageRecord.STATUS_WAITING_LINK) {
+                            Modifier.blinking()
+                        } else {
+                            Modifier
+                        },
                     )
                 }
             }
@@ -511,6 +519,9 @@ private fun statusMark(status: Int): Pair<String, Color> = when (status) {
     MessageRecord.STATUS_SENT -> " ✓ sent" to BlackoutColors.Primary
     MessageRecord.STATUS_DELIVERED -> " ✓✓ delivered" to BlackoutColors.Success
     MessageRecord.STATUS_FAILED -> " ⚠ failed" to BlackoutColors.Danger
+    // P4d: every link is down — the transmission is parked and will be retried
+    // automatically (rendered with a slow blink: waiting, not blocked).
+    MessageRecord.STATUS_WAITING_LINK -> " ⏳ waiting" to BlackoutColors.Primary
     else -> " ✓ sent" to BlackoutColors.Primary
 }
 
@@ -594,6 +605,11 @@ private fun LocationBubble(
                             text = mark.trim(),
                             style = MaterialTheme.typography.labelSmall,
                             color = color,
+                            modifier = if (record.status == MessageRecord.STATUS_WAITING_LINK) {
+                                Modifier.blinking()
+                            } else {
+                                Modifier
+                            },
                         )
                     }
                 }

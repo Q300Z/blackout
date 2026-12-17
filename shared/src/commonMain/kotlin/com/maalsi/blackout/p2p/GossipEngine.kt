@@ -9,12 +9,18 @@ import com.maalsi.blackout.data.ReceivedAlert
 import com.maalsi.blackout.data.TracerMarker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** This device's identity as broadcast in PRESENCE records (docs/P4A-PLAN.md §4). */
 data class LocalDevice(
@@ -70,6 +76,8 @@ data class GossipConfig(
      * DMs do not need to travel far, and every observed relay is metadata.
      */
     val maxMessageHops: Int = 2,
+    /** Délais successifs (ms) pour les rafales PRESENCE au démarrage (vide = désactivé). */
+    val startupPresenceDelaysMs: List<Long> = emptyList(),
 )
 
 /**
@@ -94,6 +102,8 @@ data class EngineHealth(
     val relayCount: Int = 0,
     /** Error of the most recent FAILED transmission, null when none. */
     val lastTransmissionError: String? = null,
+    /** État de santé du transport Wi-Fi Direct hybride. */
+    val wifi: WifiDirectHealth = WifiDirectHealth(),
 )
 
 /**
@@ -165,8 +175,15 @@ class GossipEngine(
     private val ed25519Verify: ((publicKey: ByteArray, payload: ByteArray, signature: ByteArray) -> Boolean)? = null,
     /** Callback invoked when a delivery ACK (TYPE_ACK) arrives for an outbound msgId. */
     private val onMessageAck: suspend (msgId: Long) -> Unit = {},
+    /** Transport Wi-Fi Direct optionnel pour le mode hybride BLE + Wi-Fi P2P. */
+    private val wifiTransport: EnvelopeTransport? = null,
 ) {
     private val assembler = FragmentAssembler(config.assemblyTimeoutMs, nowMs)
+    private val assemblerMutex = Mutex()
+    private val broadcastMutex = Mutex()
+    private val envelopeMutex = Mutex()
+    private val schedulerMutex = Mutex()
+    private val replyJobsMutex = Mutex()
 
     /**
      * Audit cause #8 — advertising duty cycle: idle backoff 100 ms → 2.5 s,
@@ -216,6 +233,8 @@ class GossipEngine(
     private var cachedPresenceEnvelope: ByteArray? = null
     private var cachedPresenceKey: String? = null
     private var cachedPresenceAtMs: Long = 0L
+
+    @Volatile
     private var lastPresenceSentAtMs: Long = 0L
 
     /** Number of alerts forwarded by this device (debug/stats). */
@@ -223,7 +242,32 @@ class GossipEngine(
         private set
 
     /** True while an alert/relay/presence broadcast owns the advertiser. */
+    @Volatile
     private var broadcastActive = false
+
+    /** Indique qu'une annonce PRESENCE a été différée car le canal BLE était occupé. */
+    @Volatile
+    private var presenceDeferred = false
+
+    /** Indique qu'une invitation Wi-Fi Direct a été différée car le canal BLE était occupé. */
+    @Volatile
+    private var inviteDeferred = false
+
+    /** Dernière invitation Wi-Fi Direct à diffuser lors du rattrapage après vidage de la file. */
+    @Volatile
+    private var lastWifiInvite: WifiInvite? = null
+
+    /** Cache de déduplication des annonces PRESENCE récentes (clé → (hash, horodatage ms)). */
+    private val recentPresenceHashes = LinkedHashMap<String, Pair<Int, Long>>()
+
+    /** Clé composite de déduplication des invitations Wi-Fi Direct reçues. */
+    private data class WifiInviteKey(val goFingerprint: String, val port: Int, val ssid: String)
+
+    /** Cache de déduplication des invitations Wi-Fi Direct récentes (clé → horodatage ms). */
+    private val recentWifiInvites = LinkedHashMap<WifiInviteKey, Long>()
+
+    /** Tâches de debounce anti-collision pour `replyToUnknownSource`, indexées par `sourceId`. */
+    private val pendingReplyJobs = mutableMapOf<String, Job>()
 
     /** Start scan supervision, queue worker, PRESENCE loop and fragment purge on [scope]. */
     fun start(scope: CoroutineScope) {
@@ -231,20 +275,22 @@ class GossipEngine(
         // is not "busy" — the ladder must be able to back off from tick one).
         advertiseScheduler.onTraffic(nowMs())
         scope.launch {
-            // F7b: resume jobs that were in flight when the process died
-            // (crash / LMK / reboot) BEFORE the worker loop drains the channel.
-            queue.restore()
             superviseScan(scope)
         }
         scope.launch {
             while (isActive) {
                 delay(config.assemblyTimeoutMs / 2)
-                assembler.purgeExpired()
+                assemblerMutex.withLock { assembler.purgeExpired() }
+                // Purge TTL indépendante du Wi-Fi Direct pour éviter toute rétention de pairs expirés.
+                registry.pruneExpired()
+                if (wifiTransport != null) {
+                    notifyWifiPresenceHint()
+                }
                 // Audit cause #8: advertising duty cycle — own transmissions
                 // count as traffic (fast interval), otherwise the ladder
                 // backs off while the mesh is idle.
                 if (broadcastActive || queue.busy) {
-                    advertiseScheduler.onTraffic(nowMs())
+                    schedulerMutex.withLock { advertiseScheduler.onTraffic(nowMs()) }
                 } else {
                     applyAdvertiseInterval()
                 }
@@ -255,32 +301,155 @@ class GossipEngine(
         }
         // Queue worker: one advertiser at a time (BLE half-duplex).
         scope.launch {
+            // F7b: resume jobs that were in flight when the process died
+            // (crash / LMK / reboot) BEFORE the worker loop drains the channel.
+            queue.restore()
             while (isActive) {
                 val job = queue.take()
                 try {
                     queue.start(job)
-                    broadcastEnvelope(job.envelope, job.durationMs, jobId = job.id)
-                    queue.complete(job.id)
+                    val sentOverWifi = wifiTransport?.let {
+                        try {
+                            it.send(job.envelope, excludeSourceId = job.excludeSourceId)
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Exception) {
+                            false
+                        }
+                    } ?: false
+                    try {
+                        broadcastMutex.withLock {
+                            broadcastEnvelope(job.envelope, job.durationMs, jobId = job.id)
+                        }
+                        queue.complete(job.id)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (bleError: Exception) {
+                        if (sentOverWifi) {
+                            queue.complete(job.id)
+                        } else {
+                            throw bleError
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (error: Exception) {
                     // Audit fix 1: keep the failure reason for diagnostics
                     // (was: silently discarded) instead of losing it.
                     lastTransmissionError =
                         "${job.kind.name.lowercase()}: ${error::class.simpleName}: ${error.message}"
                     publishHealth()
-                    queue.fail(job.id)
+                    // P4d: user-visible transmissions (message/alert) that failed
+                    // because every link was down (phone asleep: Wi-Fi Direct
+                    // group gone, BLE throttled by Doze) are parked in WAITING
+                    // — non-terminal, persisted — and auto-retried with backoff
+                    // by the retry supervisor instead of dying as FAILED.
+                    // RELAY self-heals through the epidemic; everything else
+                    // still fails for good (manual retry stays available).
+                    val nextDelayMs = if (job.kind in TransmissionRetryPolicy.retryableKinds) {
+                        TransmissionRetryPolicy.nextDelayMs(job.attempts + 1)
+                    } else {
+                        null
+                    }
+                    if (nextDelayMs != null) {
+                        queue.scheduleRetry(job.id, nowMs() + nextDelayMs)
+                    } else {
+                        queue.fail(job.id)
+                    }
                 }
+                if (presenceDeferred &&
+                    !broadcastActive &&
+                    !queue.busy &&
+                    queue.items.value.none { !it.isFinished }
+                ) {
+                    presenceDeferred = false
+                    try {
+                        sendPresence()
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Exception) {
+                    }
+                }
+                val deferredInvite = lastWifiInvite
+                if (inviteDeferred &&
+                    deferredInvite != null &&
+                    !broadcastActive &&
+                    !queue.busy &&
+                    queue.items.value.none { !it.isFinished }
+                ) {
+                    inviteDeferred = false
+                    try {
+                        sendWifiInvite(deferredInvite)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        // P4d retry supervisor: re-enqueue WAITING transmissions when their
+        // backoff elapsed, and IMMEDIATELY when the Wi-Fi Direct link comes
+        // back up (connected peers 0 → ≥1) so a message queued while the
+        // group was down goes out seconds after reconnection instead of
+        // waiting for the backoff.
+        scope.launch {
+            var lastWifiPeers = 0
+            while (isActive) {
+                val wifiPeers = wifiTransport?.health?.value?.connectedPeers ?: 0
+                val linkJustUp = wifiPeers > 0 && lastWifiPeers == 0
+                queue.retryDueWaiting(force = linkJustUp)
+                lastWifiPeers = wifiPeers
+                delay(RETRY_SUPERVISOR_INTERVAL_MS)
             }
         }
         // PRESENCE loop (replaces the v1 idle beacon): keeps this device in
         // peers' registries. Skipped while a real transmission owns the
-        // advertiser; a missed beat simply delays the next one by presenceIntervalMs.
+        // advertiser; a missed beat is deferred until the queue drains.
         scope.launch {
             delay(config.initialPresenceDelayMs ?: config.presenceIntervalMs)
+            if (config.startupPresenceDelaysMs.isNotEmpty()) {
+                triggerOrDeferPresence()
+                for (startupDelayMs in config.startupPresenceDelaysMs) {
+                    if (!isActive) return@launch
+                    delay(startupDelayMs)
+                    triggerOrDeferPresence()
+                }
+                delay(config.presenceIntervalMs)
+            }
             while (isActive) {
-                if (!broadcastActive && !queue.busy) sendPresence()
+                triggerOrDeferPresence()
                 delay(config.presenceIntervalMs)
             }
         }
+        if (wifiTransport != null) {
+            scope.launch {
+                wifiTransport.inbound().collect { item ->
+                    scope.launch { handleEnvelope(item.envelope, item.sourceId) }
+                }
+            }
+            scope.launch {
+                wifiTransport.health.collect { wifiHealth ->
+                    publishHealth { it.copy(wifi = wifiHealth) }
+                }
+            }
+        }
+    }
+
+    /** Arrête les tâches de réponse différée et ferme le transport Wi-Fi Direct éventuel. */
+    fun stop() {
+        if (replyJobsMutex.tryLock()) {
+            try {
+                for (job in pendingReplyJobs.values) {
+                    job.cancel()
+                }
+                pendingReplyJobs.clear()
+            } finally {
+                replyJobsMutex.unlock()
+            }
+        } else {
+            pendingReplyJobs.values.toList().forEach { it.cancel() }
+        }
+        wifiTransport?.close()
     }
 
     /**
@@ -304,7 +473,7 @@ class GossipEngine(
                     // Audit cause #8: inbound traffic snaps the advertising
                     // duty cycle back to the fast interval right away (the
                     // transport no-ops while the interval is unchanged).
-                    advertiseScheduler.onTraffic(nowMs())
+                    schedulerMutex.withLock { advertiseScheduler.onTraffic(nowMs()) }
                     applyAdvertiseInterval()
                     // Audit fix 4: publish immediately so the diagnostics
                     // screen shows live receive counts (the slow purge tick
@@ -313,10 +482,43 @@ class GossipEngine(
                     val unknownSource = config.replyToUnknownSource && registry.nameFor(raw.sourceId) == null
                     onPeerSeen(raw.sourceId, raw.rssi)
                     registryTouch(raw.sourceId, raw.rssi)
-                    if (unknownSource && !broadcastActive && !queue.busy && nowMs() - lastPresenceSentAtMs >= 4_000L) {
-                        scope.launch { if (!broadcastActive && !queue.busy) sendPresence() }
+                    val envelope = assemblerMutex.withLock { assembler.offer(raw.sourceId, raw.data) }
+                    if (envelope == null) {
+                        // Anti-collision : différer la réponse PRESENCE de 600 ms pour ne pas
+                        // brouiller les fragments 1..7 entrants de la même source.
+                        if (unknownSource) {
+                            replyJobsMutex.withLock {
+                                pendingReplyJobs.remove(raw.sourceId)?.cancel()
+                                val job = scope.launch {
+                                    try {
+                                        delay(600L)
+                                        if (config.replyToUnknownSource &&
+                                            registry.nameFor(raw.sourceId) == null &&
+                                            !broadcastActive &&
+                                            !queue.busy &&
+                                            nowMs() - lastPresenceSentAtMs >= 4_000L
+                                        ) {
+                                            sendPresence()
+                                        }
+                                    } finally {
+                                        val self = coroutineContext[Job]
+                                        withContext(NonCancellable) {
+                                            replyJobsMutex.withLock {
+                                                if (pendingReplyJobs[raw.sourceId] === self) {
+                                                    pendingReplyJobs.remove(raw.sourceId)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                pendingReplyJobs[raw.sourceId] = job
+                            }
+                        }
+                        return@collect
                     }
-                    val envelope = assembler.offer(raw.sourceId, raw.data) ?: return@collect
+                    replyJobsMutex.withLock {
+                        pendingReplyJobs.remove(raw.sourceId)?.cancel()
+                    }
                     // Handle off the collector so a long relay never blocks scanning.
                     scope.launch { handleEnvelope(envelope, raw.sourceId) }
                 }
@@ -334,6 +536,15 @@ class GossipEngine(
             } catch (error: Exception) {
                 failures = ScanBackoff.failuresAfterScanEnd(failures, lastActivityMs, nowMs())
                 recordScanError("${error::class.simpleName}: ${error.message}")
+                val msg = error.message.orEmpty()
+                if (msg.contains("SCAN_FAILED_SCANNING_TOO_FREQUENTLY", ignoreCase = true) ||
+                    msg.contains("too frequently", ignoreCase = true) ||
+                    msg.contains("status 6", ignoreCase = true)
+                ) {
+                    publishHealth { it.copy(scanRunning = false) }
+                    delay(31_000L)
+                    continue
+                }
             }
             publishHealth { it.copy(scanRunning = false) }
             delay(ScanBackoff.delayMs(failures))
@@ -349,19 +560,27 @@ class GossipEngine(
      * power, counters) into the stored value, then applies [transform].
      */
     private fun publishHealth(transform: (EngineHealth) -> EngineHealth = { it }) {
-        _health.value = transform(
-            _health.value.copy(
-                advertisingActive = broadcastActive,
-                txPowerLevel = transport.advertisingTxPowerLevel,
-                chunksReceived = chunksReceived,
-                relayCount = relayCount,
-                lastTransmissionError = lastTransmissionError,
-            ),
-        )
+        _health.update { current ->
+            transform(
+                current.copy(
+                    advertisingActive = broadcastActive,
+                    txPowerLevel = transport.advertisingTxPowerLevel,
+                    chunksReceived = chunksReceived,
+                    relayCount = relayCount,
+                    lastTransmissionError = lastTransmissionError,
+                    wifi = wifiTransport?.health?.value ?: current.wifi,
+                ),
+            )
+        }
     }
 
     private suspend fun registryTouch(sourceId: String, rssi: Int) {
-        runCatching { registry.touchFromScan(sourceId, rssi) }
+        try {
+            registry.touchFromScan(sourceId, rssi)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -433,13 +652,59 @@ class GossipEngine(
         )
     }
 
+    /** Diffuse une invitation Wi-Fi Direct via le canal de signalisation BLE. */
+    suspend fun sendWifiInvite(invite: WifiInvite) {
+        lastWifiInvite = invite
+        if (queue.busy || !broadcastMutex.tryLock()) {
+            inviteDeferred = true
+            return
+        }
+        try {
+            inviteDeferred = false
+            val envelope = EnvelopeV2.wrap(
+                EnvelopeV2.TYPE_WIFI_INVITE,
+                hops = 0,
+                WifiInvite.encode(invite),
+            )
+            broadcastEnvelope(envelope, durationMs = 1_500L, minRounds = 2)
+        } finally {
+            broadcastMutex.unlock()
+        }
+    }
+
     private suspend fun handleEnvelope(envelope: ByteArray, sourceId: String) {
-        val parsed = EnvelopeV2.unwrap(envelope) ?: return // bad version/type → drop
-        when (parsed.type) {
-            EnvelopeV2.TYPE_PRESENCE -> handlePresence(parsed.body, sourceId)
-            EnvelopeV2.TYPE_ALERT -> handleAlert(parsed.body, parsed.hops, sourceId)
-            EnvelopeV2.TYPE_MESSAGE -> handleMessage(parsed.body, parsed.hops, sourceId)
-            EnvelopeV2.TYPE_ACK -> handleAck(parsed.body, parsed.hops, sourceId)
+        val shouldReplyPresence = envelopeMutex.withLock {
+            val parsed = EnvelopeV2.unwrap(envelope) ?: return@withLock false // bad version/type → drop
+            when (parsed.type) {
+                EnvelopeV2.TYPE_PRESENCE -> handlePresence(parsed.body, sourceId)
+                EnvelopeV2.TYPE_ALERT -> handleAlert(parsed.body, parsed.hops, sourceId)
+                EnvelopeV2.TYPE_MESSAGE -> handleMessage(parsed.body, parsed.hops, sourceId)
+                EnvelopeV2.TYPE_ACK -> handleAck(parsed.body, parsed.hops, sourceId)
+                EnvelopeV2.TYPE_WIFI_INVITE -> {
+                    val invite = WifiInvite.decode(parsed.body) ?: return@withLock false
+                    val key = WifiInviteKey(invite.goFingerprint, invite.port, invite.ssid)
+                    val now = nowMs()
+                    val lastSeen = recentWifiInvites[key]
+                    if (lastSeen == null || now - lastSeen >= DEDUP_WINDOW_MS) {
+                        if (recentWifiInvites.size >= 64) {
+                            val it = recentWifiInvites.entries.iterator()
+                            while (it.hasNext()) {
+                                if (now - it.next().value >= DEDUP_WINDOW_MS) it.remove()
+                            }
+                        }
+                        recentWifiInvites[key] = now
+                        wifiTransport?.onWifiInviteReceived(invite)
+                    }
+                }
+            }
+            config.replyToUnknownSource &&
+                registry.nameFor(sourceId) == null &&
+                !broadcastActive &&
+                !queue.busy &&
+                nowMs() - lastPresenceSentAtMs >= 4_000L
+        }
+        if (shouldReplyPresence) {
+            sendPresence()
         }
     }
 
@@ -462,10 +727,38 @@ class GossipEngine(
             registry.removeScanEntry(sourceId)
             return
         }
+        // Déduplication par source/empreinte sur 5 s pour éviter de relancer Ed25519 et Wi-Fi hint en boucle.
+        val dedupKey = record.x25519Pub?.let { x25519Fingerprint(it) } ?: sourceId
+        val bodyHash = body.contentHashCode()
+        val now = nowMs()
+        val cached = recentPresenceHashes[dedupKey]
+        if (cached != null && cached.first == bodyHash && now - cached.second < DEDUP_WINDOW_MS) {
+            return
+        }
+        if (recentPresenceHashes.size >= 128) {
+            val it = recentPresenceHashes.entries.iterator()
+            while (it.hasNext()) {
+                if (now - it.next().value.second >= DEDUP_WINDOW_MS) it.remove()
+            }
+        }
+        recentPresenceHashes[dedupKey] = bodyHash to now
+
         val verified = record.pubKeyEd25519 != null &&
             record.signature != null &&
             ed25519Verify?.invoke(record.pubKeyEd25519, PresenceRecord.signaturePayload(record), record.signature) == true
         registry.applyPresence(sourceId, record, verified)
+        notifyWifiPresenceHint()
+    }
+
+    private suspend fun notifyWifiPresenceHint() {
+        val wifi = wifiTransport ?: return
+        val device = localDevice()
+        val selfFingerprint = device.x25519Pub?.let { x25519Fingerprint(it) }
+        wifi.onPeerPresenceHint(
+            peers = registry.peers(),
+            selfFingerprint = selfFingerprint,
+            selfIsAdmin = device.role == PresenceRecord.ROLE_ADMIN,
+        )
     }
 
     private suspend fun handleAlert(body: ByteArray, hops: Int, sourceId: String) {
@@ -534,6 +827,7 @@ class GossipEngine(
                 "relay ${payload.alertId} (rev ${payload.revision}, hop ${hops + 1})",
                 EnvelopeV2.wrap(EnvelopeV2.TYPE_ALERT, hops + 1, body),
                 config.relayBroadcastMs,
+                excludeSourceId = sourceId,
             )
         }
     }
@@ -568,6 +862,7 @@ class GossipEngine(
                 "relay msg ${msg.msgId.toString(16)} (hop ${hops + 1})",
                 EnvelopeV2.wrap(EnvelopeV2.TYPE_MESSAGE, hops + 1, body),
                 config.relayBroadcastMs,
+                excludeSourceId = sourceId,
             )
         }
 
@@ -616,6 +911,7 @@ class GossipEngine(
                 "ack ${msgId.toString(16).take(6)}",
                 EnvelopeV2.wrap(EnvelopeV2.TYPE_ACK, hops + 1, body),
                 durationMs = 2_500,
+                excludeSourceId = sourceId,
             )
         }
         onMessageAck(msgId)
@@ -653,9 +949,12 @@ class GossipEngine(
         // BEFORE the first chunk (at an idle interval the controller would
         // collapse consecutive chunks into one transmission and break the
         // receiver's fragment assembly), and restart the idle clock after.
-        advertiseScheduler.onTraffic(nowMs())
+        schedulerMutex.withLock { advertiseScheduler.onTraffic(nowMs()) }
         applyAdvertiseInterval()
         try {
+            if (transport.supportsExtendedPayload && envelope.size <= 220) {
+                transport.sendExtendedEnvelope(envelope)
+            }
             val chunks = Fragmenter.fragment(envelope)
             // One full slice per chunk: the controller samples advertising
             // data once per interval (~100 ms), so back-to-back updates
@@ -674,14 +973,24 @@ class GossipEngine(
             }
         } finally {
             broadcastActive = false
-            advertiseScheduler.onTraffic(nowMs()) // idle clock restarts post-broadcast
-            publishHealth() // audit fix 1: advertising state is near-live
+            try {
+                transport.stopExtendedAdvertising()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+            } finally {
+                withContext(NonCancellable) {
+                    schedulerMutex.withLock { advertiseScheduler.onTraffic(nowMs()) } // idle clock restarts post-broadcast
+                    publishHealth() // audit fix 1: advertising state is near-live
+                }
+            }
         }
     }
 
     /** Audit cause #8 — push the scheduler's interval to the transport. */
     private suspend fun applyAdvertiseInterval() {
-        transport.applyAdvertisingIntervalMs(advertiseScheduler.intervalMs(nowMs()))
+        val intervalMs = schedulerMutex.withLock { advertiseScheduler.intervalMs(nowMs()) }
+        transport.applyAdvertisingIntervalMs(intervalMs)
     }
 
     /**
@@ -695,7 +1004,20 @@ class GossipEngine(
      * no key, signer returned garbage) falls back to the unsigned format —
      * peers simply see an unverified peer, nothing is dropped.
      */
-    private suspend fun sendPresence() {
+    private suspend fun triggerOrDeferPresence() {
+        if (!broadcastActive && !queue.busy) {
+            presenceDeferred = false
+            sendPresence()
+        } else {
+            presenceDeferred = true
+        }
+    }
+
+    /**
+     * Construit (ou récupère depuis le cache) l'enveloppe PRESENCE courante signée
+     * pour la diffusion BLE ou l'échange initial à l'ouverture d'un socket TCP.
+     */
+    suspend fun buildSignedPresenceEnvelope(): ByteArray? = schedulerMutex.withLock {
         val now = nowMs()
         val device = localDevice()
         val cacheKey = buildString {
@@ -706,42 +1028,67 @@ class GossipEngine(
             append(device.pubKeyEd25519?.contentHashCode() ?: 0)
         }
         val cached = cachedPresenceEnvelope
-        val envelope = if (cached != null && cachedPresenceKey == cacheKey && now - cachedPresenceAtMs < 60_000L) {
-            cached
-        } else {
-            var record = PresenceRecord(
-                name = device.name,
-                role = device.role,
-                versionMajor = device.versionMajor,
-                versionMinor = device.versionMinor,
-                versionPatch = device.versionPatch,
-                x25519Pub = device.x25519Pub, // P4b: +32 o when available
+        if (cached != null && cachedPresenceKey == cacheKey && now - cachedPresenceAtMs < 60_000L) {
+            return@withLock cached
+        }
+        var record = PresenceRecord(
+            name = device.name,
+            role = device.role,
+            versionMajor = device.versionMajor,
+            versionMinor = device.versionMinor,
+            versionPatch = device.versionPatch,
+            x25519Pub = device.x25519Pub, // P4b: +32 o when available
+        )
+        val seed = device.ed25519Priv
+        if (device.pubKeyEd25519 != null && seed != null && ed25519Sign != null) {
+            val timestampSec = nowSeconds() and 0xFFFF_FFFFL
+            val signed = record.copy(
+                pubKeyEd25519 = device.pubKeyEd25519,
+                timestampSec = timestampSec,
             )
-            val seed = device.ed25519Priv
-            if (device.pubKeyEd25519 != null && seed != null && ed25519Sign != null) {
-                val timestampSec = nowSeconds() and 0xFFFF_FFFFL
-                val signed = record.copy(
-                    pubKeyEd25519 = device.pubKeyEd25519,
-                    timestampSec = timestampSec,
-                )
-                val signature = runCatching {
-                    ed25519Sign(seed, PresenceRecord.signaturePayload(signed))
-                }.getOrNull()
-                if (signature != null && signature.size == PresenceRecord.SIGNATURE_SIZE) {
-                    record = signed.copy(signature = signature)
-                }
+            val signature = try {
+                ed25519Sign(seed, PresenceRecord.signaturePayload(signed))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                null
             }
-            EnvelopeV2.wrap(
-                EnvelopeV2.TYPE_PRESENCE,
-                hops = 0,
-                PresenceRecord.encode(record),
-            ).also {
-                cachedPresenceEnvelope = it
-                cachedPresenceKey = cacheKey
-                cachedPresenceAtMs = now
+            if (signature != null && signature.size == PresenceRecord.SIGNATURE_SIZE) {
+                record = signed.copy(signature = signature)
             }
         }
-        lastPresenceSentAtMs = now
-        broadcastEnvelope(envelope, config.presenceBroadcastMs, minRounds = 3)
+        return@withLock EnvelopeV2.wrap(
+            EnvelopeV2.TYPE_PRESENCE,
+            hops = 0,
+            PresenceRecord.encode(record),
+        ).also {
+            cachedPresenceEnvelope = it
+            cachedPresenceKey = cacheKey
+            cachedPresenceAtMs = now
+        }
+    }
+
+    private suspend fun sendPresence() {
+        val envelope = buildSignedPresenceEnvelope() ?: return
+        if (!broadcastMutex.tryLock()) {
+            presenceDeferred = true
+            return
+        }
+        try {
+            presenceDeferred = false
+            val minRounds = if (transport.supportsExtendedPayload) 2 else 3
+            broadcastEnvelope(envelope, config.presenceBroadcastMs, minRounds = minRounds)
+        } finally {
+            lastPresenceSentAtMs = nowMs()
+            broadcastMutex.unlock()
+        }
+    }
+
+    companion object {
+        /** Fenêtre (ms) de déduplication des paquets PRESENCE et TYPE_WIFI_INVITE identiques. */
+        private const val DEDUP_WINDOW_MS = 5_000L
+
+        /** P4d: tick of the WAITING-job retry supervisor (cheap: scans the queue only). */
+        private const val RETRY_SUPERVISOR_INTERVAL_MS = 5_000L
     }
 }

@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -50,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -195,15 +200,14 @@ private fun DeviceIdentitySection(
                             Tag("Your device", BlackoutColors.Primary)
                         }
                     }
-                    Icon(
-                        imageVector = Icons.Filled.Edit,
-                        contentDescription = "Edit device name",
-                        tint = BlackoutColors.TextMuted,
-                        modifier = Modifier
-                            .padding(6.dp)
-                            .size(16.dp)
-                            .clickable(onClick = onEdit),
-                    )
+                    IconButton(onClick = onEdit) {
+                        Icon(
+                            imageVector = Icons.Filled.Edit,
+                            contentDescription = "Edit device name",
+                            tint = BlackoutColors.TextMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
@@ -294,6 +298,7 @@ private fun DeviceRow(
                 color = BlackoutColors.Text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             tags.forEach { (label, color) -> Tag(label, color) }
         }
@@ -310,10 +315,51 @@ private fun DeviceRow(
  * Off stops the BLE transport, the gossip engine and the tracer loop
  * ([MeshService.setMeshEnabled]); on restarts them through the normal boot
  * path. Persisted in the mesh_settings DataStore, so it survives restarts.
+ *
+ * Inclut également le toggle "Wi-Fi Direct boost" avec demande de permission
+ * runtime (`NEARBY_WIFI_DEVICES` sur API 33+, sinon `ACCESS_FINE_LOCATION`).
  */
 @Composable
 private fun MeshRadioSection(context: Context) {
-    val enabled by meshEnabledFlow(context).collectAsState(initial = true)
+    val meshEnabled by meshEnabledFlow(context).collectAsState(initial = true)
+    val wifiDirectEnabled by MeshService.wifiDirectEnabledFlow(context).collectAsState(initial = true)
+    var wifiPermissionDenied by remember { mutableStateOf(false) }
+
+    val wifiPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.NEARBY_WIFI_DEVICES
+    } else {
+        Manifest.permission.ACCESS_FINE_LOCATION
+    }
+    val wifiSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+    // Vérifie dynamiquement la permission Wi-Fi à chaque reprise d'écran.
+    var hasWifiPermission by remember {
+        mutableStateOf(
+            context.checkSelfPermission(wifiPermission) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    LifecycleResumeEffect(wifiPermission) {
+        hasWifiPermission =
+            context.checkSelfPermission(wifiPermission) == PackageManager.PERMISSION_GRANTED
+        if (hasWifiPermission) {
+            wifiPermissionDenied = false
+        }
+        onPauseOrDispose { }
+    }
+
+    val wifiPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasWifiPermission = granted
+        if (granted) {
+            wifiPermissionDenied = false
+            MeshService.setWifiDirectEnabled(context, true)
+        } else {
+            wifiPermissionDenied = true
+            MeshService.setWifiDirectEnabled(context, false)
+        }
+    }
+
     Column {
         PhaseLabel("Mesh")
         SpacerHeight(8.dp)
@@ -321,9 +367,70 @@ private fun MeshRadioSection(context: Context) {
             SettingSwitchRow(
                 title = "Mesh radio",
                 subtitle = "Bluetooth mesh for alerts and encrypted messages",
-                checked = enabled,
+                checked = meshEnabled,
                 onCheckedChange = { MeshService.setMeshEnabled(context, it) },
             )
+            SpacerHeight(12.dp)
+            SettingSwitchRow(
+                title = "Wi-Fi Direct boost",
+                subtitle = if (!wifiSupported) {
+                    "Requires Android 10+"
+                } else {
+                    "High-speed P2P relay with automatic Bluetooth fallback"
+                },
+                checked = wifiDirectEnabled && hasWifiPermission,
+                enabled = wifiSupported && meshEnabled,
+                onCheckedChange = { checked ->
+                    if (checked) {
+                        wifiPermissionDenied = false
+                        val granted = context.checkSelfPermission(wifiPermission) ==
+                            PackageManager.PERMISSION_GRANTED
+                        hasWifiPermission = granted
+                        if (granted) {
+                            MeshService.setWifiDirectEnabled(context, true)
+                        } else {
+                            wifiPermissionLauncher.launch(wifiPermission)
+                        }
+                    } else {
+                        wifiPermissionDenied = false
+                        MeshService.setWifiDirectEnabled(context, false)
+                    }
+                },
+            )
+            if (wifiPermissionDenied) {
+                SpacerHeight(6.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Wi-Fi Direct permission denied",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BlackoutColors.Danger,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            try {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                        .setData(Uri.fromParts("package", context.packageName, null))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            } catch (_: ActivityNotFoundException) {
+                                // Certains OEM masquent l'écran des paramètres de l'application.
+                            }
+                        },
+                    ) {
+                        Text(
+                            text = "Open settings",
+                            color = BlackoutColors.Primary,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -484,29 +591,41 @@ private fun SettingSwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = { onCheckedChange(it) },
+            )
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+        ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                color = BlackoutColors.Text,
+                color = if (enabled) BlackoutColors.Text else BlackoutColors.TextDisabled,
             )
             SpacerHeight(2.dp)
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = BlackoutColors.TextMuted,
+                color = if (enabled) BlackoutColors.TextMuted else BlackoutColors.TextDisabled,
             )
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = BlackoutColors.Surface,
                 checkedTrackColor = BlackoutColors.Primary,
