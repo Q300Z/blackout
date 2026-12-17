@@ -30,7 +30,7 @@ jobs:
           java-version: "21"
 
       - name: Set up Gradle (with caching)
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Ensure Android SDK platform 36 is installed
         run: |
