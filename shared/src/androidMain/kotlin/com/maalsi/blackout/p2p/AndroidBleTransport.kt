@@ -26,12 +26,23 @@ import kotlin.uuid.Uuid
 import kotlin.uuid.toJavaUuid
 
 /**
- * Project-local 128-bit mesh service UUID (randomly generated for P2; not a
- * Bluetooth SIG allocation — demo-only). Carried as 128-bit SERVICE_DATA
- * (AD type 0x21) in every advertisement.
+ * Mesh service UUID, version 16 bits (P4a, docs/P4A-PLAN.md §2): `0xB10A`, a
+ * project-local custom value (not a Bluetooth SIG allocation — demo-only, to
+ * be revisited before any store publication).
+ *
+ * Why 16 bits: a legacy 31-byte advertisement with a 128-bit UUID leaves only
+ * 8 service-data bytes (flags 3 + AD header 2 + UUID 16 + data), forcing
+ * 8-byte slices; with the 16-bit form the same budget leaves 20 data bytes
+ * (flags 3 + AD header 2 + UUID 2 + data) → MAX_SLICE = 20, i.e. ~2× fewer
+ * chunks per envelope and ~2× faster transmissions.
+ *
+ * On the wire the controller emits the shortest representation (AD type 0x16,
+ * 2-byte UUID); Android's scanner expands 16-bit UUIDs to the SIG base form,
+ * so both sides use the expanded UUID below.
  */
 object MeshUuid {
-    val uuid: Uuid = Uuid.parse("9659a312-5a52-4ec1-bd2e-fe6d20bd040b")
+    /** 0xB10A expanded to the Bluetooth SIG base UUID (what scanners see). */
+    val uuid: Uuid = Uuid.parse("0000b10a-0000-1000-8000-00805f9b34fb")
     val parcel: ParcelUuid = ParcelUuid(uuid.toJavaUuid())
 }
 
@@ -41,13 +52,17 @@ object MeshUuid {
  * The two roles are split according to Kable's actual capabilities (see the
  * [BleTransport] docstring and docs/DEMO-P2.md):
  *
- * - **Inbound (scan)** — Kable [Scanner] with `SCAN_MODE_LOW_LATENCY`, no
- *   native `ScanFilter`: `Filter.ServiceData` rejects empty data, and on
- *   API 36+ a UUID-only service-data filter risks an NPE inside
+ * - **Inbound (scan)** — Kable [Scanner] with `SCAN_MODE_LOW_LATENCY`.
+ *   Audit fix 5: on API ≤ 35 a native `ScanFilter` on the mesh service UUID
+ *   is registered through Kable's `filters { }` DSL — a single natively
+ *   filterable predicate becomes a real `ScanFilter` (controller-side
+ *   filtering, fewer OEM wakeups/scanner throttling) with no leftover flow
+ *   filter. On API 36+ the native path is deliberately NOT used: a
+ *   UUID-only service-data filter risks an NPE inside
  *   `ScanFilter.matchesPartialData` when Kable passes `null` data (verified
- *   against the android-36.1 sources). The mesh filter therefore runs in
- *   Kotlin on `serviceData(MeshUuid)`; the extra advertisements reaching the
- *   app during a 30 s demo window are negligible.
+ *   against the android-36.1 sources), so the mesh filter runs in Kotlin on
+ *   `serviceData(MeshUuid)` — the extra advertisements reaching the app
+ *   during a 30 s demo window are negligible.
  *
  * - **Outbound (advertise)** — `android.bluetooth.le.BluetoothLeAdvertiser`
  *   advertising sets; Kable does not implement the GAP advertiser role. One
@@ -60,8 +75,9 @@ object MeshUuid {
  *   Kable does not surface extended-advertisement payloads to the inbound
  *   flow (verified on a Pixel 9 Pro → Galaxy A54 hardware test: the receiver's
  *   controller logged extended-advertisement reports while the app received
- *   nothing). Legacy mode is universally parseable and the 10-byte chunks
- *   fit the legacy budget exactly (flags + 128-bit UUID + 10 data bytes = 31).
+ *   nothing). Legacy mode is universally parseable and the 20-byte chunks fit
+ *   the legacy budget with the 16-bit mesh UUID (flags + AD header + 2-byte
+ *   UUID + 20 data bytes = 27 ≤ 31).
  */
 class AndroidBleTransport(context: Context) : BleTransport {
 
@@ -80,12 +96,23 @@ class AndroidBleTransport(context: Context) : BleTransport {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             adapter?.isLeExtendedAdvertisingSupported == true
 
-    // ---- inbound: Kable Scanner, flow-level mesh filter ----
+    // ---- inbound: Kable Scanner ----
 
     private val scanner = Scanner {
         scanSettings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
+        if (Build.VERSION.SDK_INT < 36) {
+            // Audit fix 5: native ScanFilter on the mesh service UUID (API ≤
+            // 35). Kable turns this single natively-filterable predicate into
+            // a real ScanFilter and keeps no flow filter, so filtering moves
+            // into the controller — fewer wakeups and less exposure to OEM
+            // scan throttling. API 36+ keeps the Kotlin filter below (NPE
+            // risk in the platform's service-data matching — see class KDoc).
+            filters {
+                match { services = services + MeshUuid.uuid }
+            }
+        }
     }
 
     override fun inbound(): Flow<RawAdvert> = scanner.advertisements
@@ -94,11 +121,13 @@ class AndroidBleTransport(context: Context) : BleTransport {
             RawAdvert(sourceId = advert.identifier, rssi = advert.rssi, data = data)
         }
         .catch { error ->
-            // UnmetRequirementException: scan unavailable (missing permissions,
-            // Bluetooth off, or location services off on API <= 30). Log and
-            // end the flow instead of crashing the engine's collector.
+            // Audit fix 1: map the platform's "scan refused" failure to
+            // ScanUnavailableException so the engine's supervision loop
+            // retries on a fixed calm interval and surfaces the reason in
+            // the status/diagnostics (was: silent Log.w + dead flow — the
+            // "Galaxy emits but never receives" symptom).
             if (error is UnmetRequirementException) {
-                Log.w(tag, "scan unavailable: ${error.message}")
+                throw ScanUnavailableException(error.message ?: "scan refused by the platform")
             } else {
                 throw error
             }
@@ -149,6 +178,10 @@ class AndroidBleTransport(context: Context) : BleTransport {
      */
     @Volatile
     private var txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+
+    /** Audit fix 1/4 — diagnostics: null while no advertising set is active. */
+    override val advertisingTxPowerLevel: Int?
+        get() = if (started != null) txPowerLevel else null
 
     private var startDeferred: CompletableDeferred<AdvertisingSet>? = null
 

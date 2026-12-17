@@ -6,10 +6,14 @@ plugins {
 }
 
 // P2: P2P alert inbox + dedup table (see docs/DEMO-P2.md).
+// P4b (v2): private-messages table. SQLDelight 2.x has no `version` DSL —
+// the schema version is derived from the migration files: `migrations/1.sqm`
+// upgrades v1 → v2, so existing blackout.db files auto-migrate on open.
 sqldelight {
     databases {
         create("BlackoutDb") {
             packageName.set("com.maalsi.blackout.data.db")
+            verifyMigrations.set(true)
         }
     }
 }

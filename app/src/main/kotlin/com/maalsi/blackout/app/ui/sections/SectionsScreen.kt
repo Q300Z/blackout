@@ -8,10 +8,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Backpack
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -49,6 +54,10 @@ fun SectionsScreen(navController: NavHostController) {
     val kitChecked by context.progressDataStore.data
         .map { it[ProgressKeys.KIT_CHECKED] ?: emptySet() }
         .collectAsState(initial = emptySet())
+    // Sections the user already opened (marked read by SectionReaderScreen).
+    val readSections by context.progressDataStore.data
+        .map { it[ProgressKeys.READ_SECTIONS] ?: emptySet() }
+        .collectAsState(initial = emptySet())
     Scaffold(
         containerColor = Color.Transparent,
         topBar = {
@@ -70,9 +79,9 @@ fun SectionsScreen(navController: NavHostController) {
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                phaseGroup("Before — prepare", Phase.PREPARE, navController)
-                phaseGroup("During — respond", Phase.RESPOND, navController)
-                phaseGroup("After — recover", Phase.RECOVER, navController)
+                phaseGroup("Before — prepare", Phase.PREPARE, navController, readSections)
+                phaseGroup("During — respond", Phase.RESPOND, navController, readSections)
+                phaseGroup("After — recover", Phase.RECOVER, navController, readSections)
 
                 // P3 point 5: entry point to the Emergency Kit checklist.
                 KitEntryCard(
@@ -87,11 +96,16 @@ fun SectionsScreen(navController: NavHostController) {
 }
 
 @Composable
-private fun phaseGroup(title: String, phase: Phase, navController: NavHostController) {
+private fun phaseGroup(
+    title: String,
+    phase: Phase,
+    navController: NavHostController,
+    readSections: Set<String>,
+) {
     SpacerHeight(8.dp)
     PhaseLabel(title)
     ContentRepository.sections.filter { it.phase == phase }.forEach { section ->
-        SectionRow(navController, section)
+        SectionRow(navController, section, read = section.id.toString() in readSections)
     }
 }
 
@@ -101,10 +115,13 @@ private fun KitEntryCard(navController: NavHostController, checked: Int, total: 
         modifier = Modifier.clickable { navController.navigate(Routes.KIT) },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "🎒",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(end = 12.dp),
+            Icon(
+                imageVector = Icons.Filled.Backpack,
+                contentDescription = null,
+                tint = BlackoutColors.Primary,
+                modifier = Modifier
+                    .padding(end = 12.dp)
+                    .size(28.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -129,7 +146,7 @@ private fun KitEntryCard(navController: NavHostController, checked: Int, total: 
 }
 
 @Composable
-private fun SectionRow(navController: NavHostController, section: Section) {
+private fun SectionRow(navController: NavHostController, section: Section, read: Boolean) {
     MaalsiCard(
         modifier = Modifier.clickable {
             navController.navigate(Routes.section(section.id))
@@ -152,6 +169,15 @@ private fun SectionRow(navController: NavHostController, section: Section) {
                     text = section.takeaway,
                     style = MaterialTheme.typography.bodySmall,
                     color = BlackoutColors.TextMuted,
+                )
+            }
+            if (read) {
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    imageVector = Icons.Filled.CheckCircle,
+                    contentDescription = "Read",
+                    tint = BlackoutColors.Success,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }

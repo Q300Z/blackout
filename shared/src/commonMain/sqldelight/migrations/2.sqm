@@ -1,0 +1,16 @@
+-- Migration v2 → v3 (F6 fix, rapport-revue §2 Top 10 #6).
+--
+-- OUT messages used to appear instantly as "✓✓ sent" even though the
+-- transmission could still be QUEUED or end FAILED (no wire ACK exists —
+-- that is a protocol change, deferred). The new `status` column tracks the
+-- local transmission state so the thread UI can show pending / sent /
+-- failed truthfully. IN messages always carry status = SENT (1): they
+-- arrived, whatever the column says.
+--
+-- DEFAULT 0 (PENDING) is correct for new OUT rows; existing rows keep 0,
+-- which for OUT is the honest "unknown" state and for IN is overridden to
+-- SENT by the UPDATE below.
+
+ALTER TABLE messages ADD COLUMN status INTEGER NOT NULL DEFAULT 0;
+
+UPDATE messages SET status = 1 WHERE direction = 0;

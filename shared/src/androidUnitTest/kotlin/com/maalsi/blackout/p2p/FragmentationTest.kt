@@ -10,14 +10,14 @@ class FragmentationTest {
     private fun assembler(now: () -> Long = { 0L }) = FragmentAssembler(timeoutMs = 5_000, nowMs = now)
 
     @Test
-    fun fragment86ByteEnvelopeInto11Chunks() {
+    fun fragment86ByteEnvelopeInto5Chunks() {
         val envelope = ByteArray(Envelope.ENVELOPE_SIZE) { it.toByte() }
         val chunks = Fragmenter.fragment(envelope)
-        assertEquals(11, chunks.size)
-        assertEquals(11, chunks[0][0].toInt()) // total
+        assertEquals(5, chunks.size)
+        assertEquals(5, chunks[0][0].toInt()) // total
         assertEquals(0, chunks[0][1].toInt())  // seq
-        assertEquals(10, chunks[10][1].toInt())
-        assertEquals(6, chunks[10].size - Fragmenter.HEADER_SIZE) // last slice: 86 - 10*8
+        assertEquals(4, chunks[4][1].toInt())
+        assertEquals(6, chunks[4].size - Fragmenter.HEADER_SIZE) // last slice: 86 - 4*20
     }
 
     @Test
@@ -53,8 +53,8 @@ class FragmentationTest {
         val data = ByteArray(86) { it.toByte() }
         val chunks = Fragmenter.fragment(data)
 
-        // First message: only half the slices arrive.
-        chunks.take(5).forEach { asm.offer("A", it) }
+        // First message: only half the slices arrive (3 of 5 chunks).
+        chunks.take(3).forEach { asm.offer("A", it) }
         // Time passes beyond the timeout → partial dropped.
         now = 6_000
         // A fresh message from the same source restarts cleanly.

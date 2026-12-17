@@ -27,6 +27,15 @@ object AlertCrypto {
         return payload.copy(signature = signer.generateSignature())
     }
 
+    /** v2 (P4a): sign a variable-length [AlertV2] the same way. */
+    fun signV2(seed: ByteArray, payload: AlertV2): AlertV2 {
+        val signer = Ed25519Signer()
+        signer.init(true, Ed25519PrivateKeyParameters(seed, 0))
+        val body = AlertV2Codec.signableBytes(payload)
+        signer.update(body, 0, body.size)
+        return payload.copy(signature = signer.generateSignature())
+    }
+
     /** True iff the payload signature verifies against [publicKey] (raw 32 bytes). */
     fun verify(publicKey: ByteArray, payload: AlertPayload): Boolean {
         if (payload.signature.size != AlertPayload.SIGNATURE_SIZE) return false
@@ -34,6 +43,44 @@ object AlertCrypto {
             val signer = Ed25519Signer()
             signer.init(false, Ed25519PublicKeyParameters(publicKey, 0))
             val body = AlertPayloadCodec.signableBytes(payload)
+            signer.update(body, 0, body.size)
+            signer.verifySignature(payload.signature)
+        } catch (_: Exception) {
+            false // malformed key/sig → untrusted, never displayed
+        }
+    }
+
+    /**
+     * Security fix #1: raw-byte Ed25519 signing — used for v2 PRESENCE
+     * records (the canonical payload comes from [PresenceRecord.signaturePayload]).
+     */
+    fun signRaw(seed: ByteArray, payload: ByteArray): ByteArray {
+        val signer = Ed25519Signer()
+        signer.init(true, Ed25519PrivateKeyParameters(seed, 0))
+        signer.update(payload, 0, payload.size)
+        return signer.generateSignature()
+    }
+
+    /** Security fix #1: raw-byte Ed25519 verification (false on any malformed input). */
+    fun verifyRaw(publicKey: ByteArray, payload: ByteArray, signature: ByteArray): Boolean {
+        if (signature.size != 64) return false
+        return try {
+            val signer = Ed25519Signer()
+            signer.init(false, Ed25519PublicKeyParameters(publicKey, 0))
+            signer.update(payload, 0, payload.size)
+            signer.verifySignature(signature)
+        } catch (_: Exception) {
+            false // malformed key/sig → unverified, never dropped
+        }
+    }
+
+    /** v2 (P4a): verify a variable-length [AlertV2] against [publicKey]. */
+    fun verifyV2(publicKey: ByteArray, payload: AlertV2): Boolean {
+        if (payload.signature.size != AlertV2.SIGNATURE_SIZE) return false
+        return try {
+            val signer = Ed25519Signer()
+            signer.init(false, Ed25519PublicKeyParameters(publicKey, 0))
+            val body = AlertV2Codec.signableBytes(payload)
             signer.update(body, 0, body.size)
             signer.verifySignature(payload.signature)
         } catch (_: Exception) {
@@ -59,5 +106,10 @@ object DemoSigningKeys {
     /** Verifier wired to the pinned MAALSI key — the only trust anchor. */
     val PINNED_VERIFIER: AlertVerifier = AlertVerifier { payload ->
         AlertCrypto.verify(PinnedKeys.MAALSI_PUBLIC_KEY, payload)
+    }
+
+    /** v2 (P4a) verifier wired to the same pinned MAALSI key. */
+    val PINNED_V2_VERIFIER: AlertV2Verifier = AlertV2Verifier { payload ->
+        AlertCrypto.verifyV2(PinnedKeys.MAALSI_PUBLIC_KEY, payload)
     }
 }

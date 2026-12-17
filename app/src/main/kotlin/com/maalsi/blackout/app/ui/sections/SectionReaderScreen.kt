@@ -23,11 +23,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
+import com.maalsi.blackout.app.data.markSectionRead
 import com.maalsi.blackout.app.navigation.Routes
 import com.maalsi.blackout.app.theme.BlackoutColors
 import com.maalsi.blackout.app.theme.ScreenBackground
@@ -42,8 +46,15 @@ import com.maalsi.blackout.domain.SectionBlock
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SectionReaderScreen(navController: NavHostController, sectionId: Int) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val section = ContentRepository.sections.firstOrNull { it.id == sectionId }
         ?: ContentRepository.sections.first()
+
+    // Progression: opening a section counts as "read" (Home readiness card).
+    LaunchedEffect(sectionId) {
+        markSectionRead(context, scope, sectionId)
+    }
 
     Scaffold(
         containerColor = Color.Transparent,

@@ -24,6 +24,10 @@ object ProgressKeys {
     val QUIZ_BEST = intPreferencesKey("quiz_best")
     val QUIZ_LAST = intPreferencesKey("quiz_last")
     val QUIZ_ATTEMPTS = intPreferencesKey("quiz_attempts")
+
+    /** Guide sections the user has opened at least once (ids as strings —
+     *  DataStore only offers string-set keys). */
+    val READ_SECTIONS = stringSetPreferencesKey("read_sections")
 }
 
 fun setKitItem(context: Context, scope: CoroutineScope, id: String, checked: Boolean) {
@@ -44,6 +48,16 @@ fun saveQuizResult(context: Context, scope: CoroutineScope, score: Int, total: I
             prefs[ProgressKeys.QUIZ_ATTEMPTS] = attempts
             prefs[ProgressKeys.QUIZ_BEST] = best
             prefs[ProgressKeys.QUIZ_LAST] = score
+        }
+    }
+}
+
+/** Marks a guide section as read (called when the reader screen is opened). */
+fun markSectionRead(context: Context, scope: CoroutineScope, sectionId: Int) {
+    scope.launch {
+        context.progressDataStore.edit { prefs ->
+            val current = prefs[ProgressKeys.READ_SECTIONS] ?: emptySet()
+            prefs[ProgressKeys.READ_SECTIONS] = current + sectionId.toString()
         }
     }
 }

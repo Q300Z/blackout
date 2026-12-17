@@ -39,5 +39,22 @@ interface BleTransport {
      */
     suspend fun sendAdvChunk(chunk: ByteArray)
 
+    /**
+     * Audit fix 1/4 — diagnostics: TX power level of the currently active
+     * advertising set (`AdvertiseSettings.ADVERTISE_TX_POWER_*` constant);
+     * null when no set is advertising. Sampled by the engine's health pump.
+     */
+    val advertisingTxPowerLevel: Int? get() = null
+
     fun close()
 }
+
+/**
+ * Audit fix 1 — the scan is unavailable for a *state* reason the app cannot
+ * fix by retrying fast (missing/revoked permissions, Bluetooth off, location
+ * services off on API ≤ 30…). [BleTransport.inbound] implementations map
+ * platform-specific failures (Kable `UnmetRequirementException`) to this, so
+ * the engine's supervision loop retries on a fixed calm interval and the
+ * reason becomes visible in the status/diagnostics instead of dying silently.
+ */
+class ScanUnavailableException(message: String) : Exception(message)

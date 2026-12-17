@@ -28,10 +28,11 @@ object Envelope {
 /**
  * Sequential fragmentation for legacy BLE advertisements (31-byte packets).
  *
- * Chunk layout: [total u8][seq u8][slice…]. With the mesh service UUID in a
- * 128-bit service-data AD structure plus flags, 10 payload bytes fit per
- * advertisement → MAX_SLICE = 8 keeps a safety margin. An 86-byte envelope
- * therefore needs 11 chunks.
+ * Chunk layout: [total u8][seq u8][slice…]. With the mesh service UUID as a
+ * 16-bit UUID (0xB10A, P4a) the AD structure leaves 24 service-data bytes per
+ * advertisement (flags 3 o + UUID header 4 o) → MAX_SLICE = 20 keeps a safety
+ * margin (same 10→8 ratio as the v1 128-bit UUID layout). A 90-byte envelope
+ * (template alert) therefore needs 5 chunks; 214 bytes (typical alert) needs 11.
  *
  * BLE 5 extended advertising (API 33+) is used by the Android transport when
  * available for better range/reliability; the chunk format is unchanged and
@@ -39,7 +40,7 @@ object Envelope {
  */
 object Fragmenter {
     const val HEADER_SIZE = 2
-    const val MAX_SLICE = 8
+    const val MAX_SLICE = 20
     const val MAX_TOTAL = 64
 
     fun fragment(data: ByteArray, maxSlice: Int = MAX_SLICE): List<ByteArray> {

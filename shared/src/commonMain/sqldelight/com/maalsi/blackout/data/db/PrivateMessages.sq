@@ -1,0 +1,79 @@
+-- P4b private messaging (docs/P4B-PLAN.md §5): decrypted 1-à-1 messages,
+-- plaintext at rest on the device (accepted demo limitation).
+-- peerFingerprint = first 4 bytes of SHA-256(peer X25519 pub), hex (8 chars)
+-- — the stable peer identity (the BLE deviceId is a rotating RPA).
+-- direction: 0 = IN (received over the mesh), 1 = OUT (sent by this device).
+-- status (F6 fix): local transmission state for OUT rows — 0 = PENDING
+-- (queued, not yet broadcast), 1 = SENT (broadcast done; NO wire ACK exists,
+-- so "sent" means "handed to the mesh", never "received"), 2 = FAILED.
+-- IN rows are always 1 (they arrived). Added by migrations/2.sqm (v2 → v3).
+--
+-- File is named PrivateMessages.sq (not Messages.sq) because SQLDelight
+-- derives both the queries interface (file name) and the row class (table
+-- name) — "Messages" twice in the same package would collide.
+
+CREATE TABLE messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    peerFingerprint TEXT    NOT NULL,
+    peerName        TEXT    NOT NULL,
+    direction       INTEGER NOT NULL,
+    text            TEXT    NOT NULL,
+    sentAtMs        INTEGER NOT NULL,
+    readAtMs        INTEGER,
+    status          INTEGER NOT NULL DEFAULT 0
+);
+
+insertMessage:
+INSERT INTO messages
+    (peerFingerprint, peerName, direction, text, sentAtMs, readAtMs, status)
+VALUES
+    (:peerFingerprint, :peerName, :direction, :text, :sentAtMs, :readAtMs, :status);
+
+-- Row id of the message just inserted (call inside the same transaction).
+lastRowId:
+SELECT last_insert_rowid();
+
+-- One conversation thread, oldest first (wall-clock ordering — skew between
+-- phones tolerated, demo scope).
+selectThread:
+SELECT id, peerFingerprint, peerName, direction, text, sentAtMs, readAtMs, status
+FROM messages
+WHERE peerFingerprint = :peerFingerprint
+ORDER BY sentAtMs ASC, id ASC
+LIMIT :limit;
+
+-- F6: transmission-status transition for one OUT row (PENDING → SENT|FAILED).
+setStatusById:
+UPDATE messages
+SET status = :status
+WHERE id = :id;
+
+-- Conversation list: latest message per peer (MAX(id) — autoincrement) +
+-- unread badge, most recent conversation first.
+selectConversations:
+SELECT
+    m.peerFingerprint,
+    m.peerName,
+    m.text AS lastText,
+    m.sentAtMs AS lastSentAtMs,
+    (SELECT COUNT(*) FROM messages u
+      WHERE u.peerFingerprint = m.peerFingerprint
+        AND u.direction = 0 AND u.readAtMs IS NULL) AS unreadCount
+FROM messages m
+WHERE m.id IN (SELECT MAX(id) FROM messages GROUP BY peerFingerprint)
+ORDER BY m.sentAtMs DESC
+LIMIT :limit;
+
+unreadCount:
+SELECT COUNT(*) FROM messages
+WHERE peerFingerprint = :peerFingerprint
+  AND direction = 0 AND readAtMs IS NULL;
+
+markRead:
+UPDATE messages
+SET readAtMs = :readAtMs
+WHERE peerFingerprint = :peerFingerprint
+  AND direction = 0 AND readAtMs IS NULL;
+
+clearMessages:
+DELETE FROM messages;

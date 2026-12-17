@@ -1,0 +1,31 @@
+-- Migration v1 → v2 (P4b, docs/P4B-PLAN.md §5).
+--
+-- v1 schema (as shipped to devices): alerts_inbox + seen_alerts only.
+-- alert_history was added in P4a but never shipped as its own version, and
+-- the messages table is new in P4b — both are created here. IF NOT EXISTS
+-- keeps the migration idempotent for any device that already has them
+-- (e.g. a debug build carrying the P4a schema under user_version=1).
+
+CREATE TABLE IF NOT EXISTS alert_history (
+    alertId     INTEGER NOT NULL PRIMARY KEY,
+    issuedAt    INTEGER NOT NULL,
+    revision    INTEGER NOT NULL,
+    severity    INTEGER NOT NULL,
+    category    INTEGER NOT NULL,
+    textRef     INTEGER NOT NULL,
+    text        TEXT,
+    senderName  TEXT,
+    durationMin INTEGER,
+    status      TEXT NOT NULL,
+    updatedAt   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    peerFingerprint TEXT    NOT NULL,
+    peerName        TEXT    NOT NULL,
+    direction       INTEGER NOT NULL,
+    text            TEXT    NOT NULL,
+    sentAtMs        INTEGER NOT NULL,
+    readAtMs        INTEGER
+);

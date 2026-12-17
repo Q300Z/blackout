@@ -19,7 +19,24 @@ class FakeTransport : BleTransport {
     /** Every chunk the engine pushed to advertising, in order. */
     val sentChunks: MutableList<ByteArray> = mutableListOf()
 
-    override fun inbound(): Flow<RawAdvert> = inboundChannel.receiveAsFlow()
+    /**
+     * Test hook (audit fix 1): how many times [inbound] was called — the
+     * engine's scan supervision re-arms it after every flow end/error.
+     */
+    var inboundAttempts = 0
+        private set
+
+    /**
+     * Test hook: when set, every [inbound] call throws it (simulates a scan
+     * failure — e.g. a [ScanUnavailableException] from the platform).
+     */
+    var failWith: Exception? = null
+
+    override fun inbound(): Flow<RawAdvert> {
+        inboundAttempts++
+        failWith?.let { throw it }
+        return inboundChannel.receiveAsFlow()
+    }
 
     override suspend fun sendAdvChunk(chunk: ByteArray) {
         sentChunks += chunk.copyOf()
@@ -28,6 +45,15 @@ class FakeTransport : BleTransport {
     /** Test helper: simulate receiving [raw] (non-suspending; buffered). */
     fun emit(raw: RawAdvert) {
         check(inboundChannel.trySend(raw).isSuccess) { "FakeTransport buffer full" }
+    }
+
+    /**
+     * Test helper (audit fix 1): end the inbound flow — buffered adverts are
+     * still delivered, then the flow completes, exactly like a platform scan
+     * that stops. The engine's supervision loop must re-arm it.
+     */
+    fun closeInbound() {
+        inboundChannel.close()
     }
 
     /** Convenience: fragment [envelope] and emit every chunk as coming from [sourceId]. */

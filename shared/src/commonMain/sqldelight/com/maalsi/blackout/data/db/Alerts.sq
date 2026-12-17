@@ -20,9 +20,27 @@ CREATE TABLE seen_alerts (
     seenAt  INTEGER NOT NULL
 );
 
+-- alert_history: P4a — one row per alertId, upserted on creation and on each
+-- admin revision (docs/P4A-PLAN.md §5). status: 'active' | 'resolved' | 'expired'.
+CREATE TABLE alert_history (
+    alertId     INTEGER NOT NULL PRIMARY KEY,
+    issuedAt    INTEGER NOT NULL,
+    revision    INTEGER NOT NULL,
+    severity    INTEGER NOT NULL,
+    category    INTEGER NOT NULL,
+    textRef     INTEGER NOT NULL,
+    text        TEXT,
+    senderName  TEXT,
+    durationMin INTEGER,
+    status      TEXT NOT NULL,
+    updatedAt   INTEGER NOT NULL
+);
+
 -- Circular buffer: keep at most 512 inbox entries (newest first).
+-- P4a: INSERT OR REPLACE so an admin revision (same alertId, higher revision)
+-- overwrites the stored payload in place.
 insertAlert:
-INSERT OR IGNORE INTO alerts_inbox
+INSERT OR REPLACE INTO alerts_inbox
     (alertId, issuedAt, ttlSec, severity, category, langId, textRef, payload, receivedAt, hops)
 VALUES
     (:alertId, :issuedAt, :ttlSec, :severity, :category, :langId, :textRef, :payload, :receivedAt, :hops);
@@ -50,3 +68,26 @@ DELETE FROM alerts_inbox;
 
 clearSeen:
 DELETE FROM seen_alerts;
+
+-- P4a history (upsert by alertId: a revision updates the row in place).
+upsertHistory:
+INSERT OR REPLACE INTO alert_history
+    (alertId, issuedAt, revision, severity, category, textRef, text, senderName, durationMin, status, updatedAt)
+VALUES
+    (:alertId, :issuedAt, :revision, :severity, :category, :textRef, :text, :senderName, :durationMin, :status, :updatedAt);
+
+selectHistory:
+SELECT alertId, issuedAt, revision, severity, category, textRef, text, senderName, durationMin, status, updatedAt
+FROM alert_history
+ORDER BY issuedAt DESC
+LIMIT :limit;
+
+selectHistoryByAlertId:
+SELECT alertId, issuedAt, revision, severity, category, textRef, text, senderName, durationMin, status, updatedAt
+FROM alert_history
+WHERE alertId = :alertId;
+
+setHistoryStatus:
+UPDATE alert_history
+SET status = :status, updatedAt = :updatedAt
+WHERE alertId = :alertId;

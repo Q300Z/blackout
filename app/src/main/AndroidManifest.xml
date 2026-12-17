@@ -8,12 +8,13 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <!-- API <= 30: BLE scanning requires fine location (on API 31+ the
-         BLUETOOTH_SCAN neverForLocation flag above is sufficient; Kable only
-         enforces a location check on API <= 30). -->
-    <uses-permission
-        android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="30" />
+    <!-- Fine location, needed on all SDK versions: BLE scanning requires it
+         on API <= 30 (Kable enforces a location check there; on API 31+ the
+         BLUETOOTH_SCAN neverForLocation flag suffices for the mesh), and the
+         tracer / "share location" features request it at runtime on every
+         version. No maxSdkVersion cap: capping it broke the tracer on
+         Android 12+ (permission never grantable). -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="false" />
@@ -23,11 +24,18 @@
     <!-- API 34+ FGS type permission (harmless no-op on older versions). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- F7a: restart the mesh after reboot (FGS-start exemption applies to
+         BOOT_COMPLETED receivers on Android 12+). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- No INTERNET permission: P1 is fully offline by design. -->
 
+    <!-- No adb/cloud backup (allowBackup=false): the app stores X25519
+         private keys (DataStore), plaintext messages and shared positions
+         in SQLDelight/DataStore — they must stay off device-transfer
+         backups. -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -51,6 +59,15 @@
             android:name=".mesh.MeshService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- F7a: bring the mesh back up after reboot, honouring the radio toggle. -->
+        <receiver
+            android:name=".mesh.BootCompletedReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

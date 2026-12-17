@@ -72,4 +72,56 @@ class SqlAlertStore(
             queries.clearSeen()
         }
     }
+
+    // --- P4a alert history ---
+
+    override suspend fun upsertHistory(record: AlertHistoryRecord): Unit =
+        withContext(dispatcher) {
+            queries.upsertHistory(
+                alertId = record.alertId,
+                issuedAt = record.issuedAt,
+                revision = record.revision.toLong(),
+                severity = record.severity.toLong(),
+                category = record.category.toLong(),
+                textRef = record.textRef.toLong(),
+                text = record.text,
+                senderName = record.senderName,
+                durationMin = record.durationMin?.toLong(),
+                status = record.status,
+                updatedAt = record.updatedAt,
+            )
+        }
+
+    override suspend fun history(limit: Int): List<AlertHistoryRecord> =
+        withContext(dispatcher) {
+            queries.selectHistory(limit.toLong()).executeAsList().map { it.toRecord() }
+        }
+
+    override suspend fun historyByAlertId(alertId: Long): AlertHistoryRecord? =
+        withContext(dispatcher) {
+            queries.selectHistoryByAlertId(alertId).executeAsOneOrNull()?.toRecord()
+        }
+
+    override suspend fun setHistoryStatus(alertId: Long, status: String, updatedAt: Long): Unit =
+        withContext(dispatcher) {
+            queries.setHistoryStatus(
+                status = status,
+                alertId = alertId,
+                updatedAt = updatedAt,
+            )
+        }
+
+    private fun com.maalsi.blackout.data.db.Alert_history.toRecord() = AlertHistoryRecord(
+        alertId = alertId,
+        issuedAt = issuedAt,
+        revision = revision.toInt(),
+        severity = severity.toInt(),
+        category = category.toInt(),
+        textRef = textRef.toInt(),
+        text = text,
+        senderName = senderName,
+        durationMin = durationMin?.toInt(),
+        status = status,
+        updatedAt = updatedAt,
+    )
 }

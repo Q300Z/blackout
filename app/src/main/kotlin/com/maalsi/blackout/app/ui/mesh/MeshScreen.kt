@@ -9,12 +9,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,41 +26,35 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.navigation.NavHostController
+import com.maalsi.blackout.app.data.PeerKeyStore
 import com.maalsi.blackout.app.mesh.MeshService
 import com.maalsi.blackout.app.mesh.MeshUiState
+import com.maalsi.blackout.app.navigation.Routes
 import com.maalsi.blackout.app.theme.BlackoutColors
 import com.maalsi.blackout.app.theme.ScreenBackground
 import com.maalsi.blackout.app.ui.common.MaalsiCard
 import com.maalsi.blackout.app.ui.common.SpacerHeight
 import com.maalsi.blackout.data.ReceivedAlert
-import com.maalsi.blackout.p2p.AlertCrypto
-import com.maalsi.blackout.p2p.AlertPayload
-import com.maalsi.blackout.p2p.AlertPayloadCodec
-import com.maalsi.blackout.p2p.AlertTemplate
 import com.maalsi.blackout.p2p.AlertTemplates
-import com.maalsi.blackout.p2p.DemoSigningKeys
-import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlin.random.Random
+import com.maalsi.blackout.p2p.AlertV2Codec
+import com.maalsi.blackout.p2p.AlertTemplate
 
 /**
- * S7 — Mesh screen: live status of the Bluetooth P2P mesh, alerts received in
- * the current service session, and the hidden DM-2 demo emitter.
+ * S7 — Mesh screen (P4a): live status of the Bluetooth P2P mesh, the DHT-lite
+ * peer registry, alerts received in the current service session, and the
+ * hidden DM-2 demo emitter (long-press the status card).
  *
- * The demo emitter is intentionally hidden: long-press the status card to
- * reveal the ALERT-1..3 broadcast buttons (demo-only, no server involved —
- * payloads are signed with the embedded MAALSI demo key and gossiped over BLE
- * for ~30 s). See docs/DEMO-P2.md.
+ * P4a screens are reachable from the "Mesh tools" card: device identity,
+ * admin composer, alert history, network registry, transmissions queue.
  */
 @Composable
-fun MeshScreen() {
+fun MeshScreen(navController: NavHostController) {
     val status by MeshUiState.status.collectAsState()
     val sessionAlerts by MeshUiState.sessionAlerts.collectAsState()
 
@@ -84,6 +82,8 @@ fun MeshScreen() {
             StatusCard(status)
 
             PeerSection()
+
+            MeshToolsCard(navController)
 
             Text(
                 text = "Alerts received this session",
@@ -113,7 +113,7 @@ private fun StatusCard(status: MeshUiState.Status) {
             onLongClick = { demoVisible = !demoVisible },
         ),
     ) {
-        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = if (status.active) "●" else "○",
                 style = MaterialTheme.typography.titleLarge,
@@ -141,13 +141,14 @@ private fun StatusCard(status: MeshUiState.Status) {
 }
 
 /**
- * Count + list of mesh devices whose advertisements this device can hear
- * (populated by the gossip engine's onPeerSeen callback — one entry per
- * distinct source address seen over the mesh service UUID).
+ * P4a peer list: the DHT-lite registry (name/role/version via PRESENCE),
+ * falling back to a truncated address hint until the handshake arrives.
  */
 @Composable
 private fun PeerSection() {
-    val peers by MeshUiState.peers.collectAsState()
+    val peers by MeshUiState.registry.collectAsState()
+    // Security fix #3: TOFU key-substitution alerts (⚠ "Key changed" badge).
+    val keyAlerts by PeerKeyStore.securityAlerts.collectAsState()
     Text(
         text = "Detected devices (${peers.size})",
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
@@ -156,7 +157,7 @@ private fun PeerSection() {
     MaalsiCard(withBorder = false) {
         if (peers.isEmpty()) {
             Text(
-                text = "No mesh device heard yet. A device appears here as soon as its signed alerts reach you over Bluetooth.",
+                text = "No mesh device heard yet. A device appears here as soon as its signed alerts or PRESENCE handshake reach you over Bluetooth.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = BlackoutColors.TextMuted,
             )
@@ -168,13 +169,47 @@ private fun PeerSection() {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "● …${peer.id.takeLast(11)}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (fresh) BlackoutColors.Success else BlackoutColors.Text,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "● ${peer.name ?: addressHint(peer.deviceId)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (fresh) BlackoutColors.Success else BlackoutColors.Text,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (peer.isAdmin) {
+                                Text(
+                                    text = "admin",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BlackoutColors.Accent,
+                                )
+                            }
+                            // Security fix #1: discreet verification state —
+                            // "verified" = last v2 PRESENCE signature checked
+                            // out; "unverified" = legacy/unsigned record or a
+                            // failed signature (never a hard reject).
+                            Spacer(Modifier.size(6.dp))
+                            Text(
+                                text = if (peer.verified) "✓ verified" else "unverified",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (peer.verified) {
+                                    BlackoutColors.Success
+                                } else {
+                                    BlackoutColors.TextDisabled
+                                },
+                            )
+                            val alert = keyAlerts[peer.deviceId]
+                            if (alert != null) {
+                                Spacer(Modifier.size(6.dp))
+                                Text(
+                                    text = "⚠ ${alert.keyType} key changed",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BlackoutColors.Danger,
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = "${peer.rssi} dBm · ${agoLabel(now - peer.lastSeenAt)}",
                         style = MaterialTheme.typography.labelSmall,
@@ -186,23 +221,51 @@ private fun PeerSection() {
     }
 }
 
-private fun agoLabel(deltaMillis: Long): String {
-    val seconds = deltaMillis / 1000
-    return when {
-        seconds < 2 -> "just now"
-        seconds < 60 -> "${seconds}s ago"
-        else -> "${seconds / 60} min ago"
+/** Navigation card to the five P4a mesh screens. */
+@Composable
+private fun MeshToolsCard(navController: NavHostController) {
+    Text(
+        text = "Mesh tools",
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+    )
+    SpacerHeight(8.dp)
+    MaalsiCard(withBorder = false) {
+        ToolRow("Device identity", Routes.MESH_IDENTITY, navController)
+        ToolRow("Messages (encrypted)", Routes.MESH_MESSAGES, navController)
+        ToolRow("Compose alert (admin)", Routes.MESH_COMPOSE, navController)
+        ToolRow("Alert history", Routes.MESH_HISTORY, navController)
+        ToolRow("Transmissions queue", Routes.MESH_TRANSMISSIONS, navController)
     }
 }
 
-/** DM-2 demo emitter: broadcast the three CONTENT.md templates, signed, ~30 s. */
+@Composable
+private fun ToolRow(label: String, route: String, navController: NavHostController) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = { navController.navigate(route) })
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = BlackoutColors.Text,
+        )
+        Icon(
+            imageVector = Icons.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = BlackoutColors.TextMuted,
+        )
+    }
+}
+
+/** DM-2 demo emitter: broadcast the three CONTENT.md templates (v2 bodies). */
 @Composable
 private fun DemoEmitter() {
-    val scope = rememberCoroutineScope()
-    var broadcasting by remember { mutableStateOf<AlertTemplate?>(null) }
-
     Text(
-        text = "Demo emitter (DM-2) — broadcast a signed alert for ~30 s:",
+        text = "Demo emitter (DM-2) — broadcast a signed template alert:",
         style = MaterialTheme.typography.labelSmall,
         color = BlackoutColors.TextDisabled,
     )
@@ -210,31 +273,27 @@ private fun DemoEmitter() {
     AlertTemplates.ALL.forEach { template ->
         Button(
             onClick = {
-                broadcasting = template
-                scope.launch {
-                    MeshService.sendSigned(encodeDemoAlert(template))
-                    broadcasting = null
-                }
+                MeshService.composeAlert(
+                    text = null,
+                    durationMin = null,
+                    ttlSec = template.ttlSec,
+                    severity = template.severity,
+                    category = template.category,
+                    textRef = template.textRef,
+                )
             },
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 4.dp)
                 .height(44.dp),
-            enabled = broadcasting == null,
             shape = RoundedCornerShape(12.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = BlackoutColors.SurfaceRaised,
                 contentColor = BlackoutColors.Text,
-                disabledContainerColor = BlackoutColors.Surface,
-                disabledContentColor = BlackoutColors.TextDisabled,
             ),
         ) {
             Text(
-                text = if (broadcasting == template) {
-                    "Broadcasting…"
-                } else {
-                    "ALERT-${template.textRef} — ${template.title}"
-                },
+                text = "ALERT-${template.textRef} — ${template.title}",
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
@@ -243,6 +302,7 @@ private fun DemoEmitter() {
 
 @Composable
 private fun AlertRow(alert: ReceivedAlert) {
+    val v2 = remember(alert.alertId) { runCatching { AlertV2Codec.decode(alert.payload) }.getOrNull() }
     val template = AlertTemplates.byTextRef(alert.textRef)
     MaalsiCard(withBorder = alert.severity > 0) {
         Row(
@@ -266,7 +326,7 @@ private fun AlertRow(alert: ReceivedAlert) {
         }
         SpacerHeight(4.dp)
         Text(
-            text = template?.text
+            text = v2?.text ?: template?.text
                 ?: "Signed MAALSI alert received over the mesh.",
             style = MaterialTheme.typography.bodyMedium,
         )
@@ -279,21 +339,6 @@ private fun AlertRow(alert: ReceivedAlert) {
     }
 }
 
-/** Builds + signs one 85-byte demo payload (MAALSI demo key, langId EN). */
-private fun encodeDemoAlert(template: AlertTemplate): ByteArray {
-    val payload = AlertPayload(
-        alertId = Random.nextLong(1, Long.MAX_VALUE),
-        issuedAt = System.currentTimeMillis() / 1_000L,
-        ttlSec = template.ttlSec,
-        severity = template.severity,
-        category = template.category,
-        langId = 1,
-        textRef = template.textRef,
-        signature = ByteArray(AlertPayload.SIGNATURE_SIZE),
-    )
-    val signed = AlertCrypto.sign(DemoSigningKeys.MAALSI_DEMO_SEED, payload)
-    return AlertPayloadCodec.encode(signed)
-}
-
 private fun formatClock(epochMillis: Long): String =
-    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(epochMillis))
+    java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        .format(java.util.Date(epochMillis))

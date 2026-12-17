@@ -7,4 +7,6 @@
     <color name="bg_bottom">#FFF7F9FC</color>
     <color name="surface">#FFFFFFFF</color>
     <color name="orange">#FFFF7A00</color>
+    <!-- Launcher adaptive-icon background: app navy gradient top color. -->
+    <color name="launcher_bg">#FF033868</color>
 </resources>

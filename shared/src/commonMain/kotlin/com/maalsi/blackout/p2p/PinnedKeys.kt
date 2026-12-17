@@ -49,3 +49,12 @@ fun interface AlertVerifier {
     /** True iff [payload]'s signature verifies against the pinned MAALSI key. */
     fun verify(payload: AlertPayload): Boolean
 }
+
+/**
+ * v2 verification contract (P4a): same trust model — the [AlertV2] body's
+ * Ed25519 signature must verify against the pinned MAALSI public key.
+ * androidMain impl: [DemoSigningKeys.PINNED_V2_VERIFIER] via BouncyCastle.
+ */
+fun interface AlertV2Verifier {
+    fun verify(payload: AlertV2): Boolean
+}

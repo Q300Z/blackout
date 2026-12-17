@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Simple orange bolt on transparent: launcher foreground. -->
+<!-- MAALSI mark (favicon.svg : M blanc + éclair orange) vectorisé.
+     Foreground + couche monochrome de l'adaptive icon.
+     Echelle calibrée : tous les points <= r=32.5dp du centre (safe zone 33dp),
+    largeur ~48dp (mini doc 48dp), dans le carré 66dp garanti. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:fillColor="#FF7A00"
-        android:pathData="M60,20 L38,60 L52,60 L46,88 L74,46 L58,46 Z" />
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M29.84 66.96L29.84 37.70C29.84 34.52 32.10 32.27 35.28 32.27L37.12 32.27C39.12 32.27 40.21 32.52 41.30 33.86L52.66 48.23L69.71 33.61C70.88 32.60 71.72 32.27 73.22 32.27L78.16 32.27L78.16 64.36L69.55 64.36L69.55 44.14L50.57 59.60L38.54 45.31L38.54 61.02Z" />
+    <path
+        android:fillColor="#FFFF7A00"
+        android:pathData="M65.12 50.24L60.52 60.60L66.04 60.60L51.07 75.73L55.84 64.87L50.16 64.87Z" />
 </vector>
